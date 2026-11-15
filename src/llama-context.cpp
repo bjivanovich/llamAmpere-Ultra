@@ -5842,9 +5842,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             (b1_cache_device_pending && sched_reserve_tokens <= 16 && b1_pending_publish_enabled()))) {
         // At writing scratch with tables pending, the call is either 9-16 rows or a short prompt that
         // prompt_buffers_resize kept at writing size because this publish follows the output reserve above.
+        const bool had_pending = b1_cache_device_pending;
         b1_cache_warm();
         b1_cache_device_prepare();
-        if (n_tokens_all > sched_reserve_tokens && !b1_cache_device_active) {
+        if (had_pending && n_tokens_all > sched_reserve_tokens && !b1_cache_device_active) {
             LLAMA_LOG_WARN("%s: device expert prepare failed before a %u-row call kept at %u scratch rows; it runs on "
                     "host experts (LLAMA_PENDING_PUBLISH=0 restores the grow)\n", __func__, n_tokens_all, sched_reserve_tokens);
         }
