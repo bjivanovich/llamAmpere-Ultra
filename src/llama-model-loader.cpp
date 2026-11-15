@@ -22,7 +22,14 @@
 #include <regex>
 #include <sstream>
 #include <fstream>
-#ifndef _WIN32
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <memoryapi.h>
+#else
 #include <sys/mman.h>
 #include <unistd.h>
 #include <fcntl.h>
