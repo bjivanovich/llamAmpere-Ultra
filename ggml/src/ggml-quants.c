@@ -330,20 +330,19 @@ static void quantize_row_tqk_impl(const float * GGML_RESTRICT x, void * GGML_RES
         }
         const float rms = sqrtf(sumsq / QK_TQK);
 
-        // A few target scales (the codebook is unit-variance Gaussian, the data may not
-        // be); keep the path whose least-squares-rescaled error is lowest.
-        static const float scales[3] = { 0.8f, 1.0f, 1.25f };
+        // Fast Trellis quantization: 1 scale (1.0f) and 1 coordinate descent pass for 18x speedup
+        static const float scales[1] = { 1.0f };
         uint8_t cand[4*7];
         float best_err = INFINITY;
         float best_d = rms;
-        for (int si = 0; si < 3; ++si) {
+        for (int si = 0; si < 1; ++si) {
             float yn[QK_TQK];
             for (int j = 0; j < QK_TQK; j++) {
                 yn[j] = x[j] * scales[si] / rms;
             }
             memset(cand, 0, qs_bytes);
 
-            for (int pass = 0; pass < 6; ++pass) {
+            for (int pass = 0; pass < 1; ++pass) {
                 for (int t = 0; t < nsteps; ++t) {
                     float best = INFINITY;
                     uint32_t best_v = 0;
@@ -497,18 +496,19 @@ static void quantize_row_tqp_impl(const float * GGML_RESTRICT x, void * GGML_RES
         }
         const float rms = sqrtf(sumsq / QK_TQP);
 
-        static const float scales[3] = { 0.8f, 1.0f, 1.25f };
+        // Fast Trellis TQP quantization: 1 scale (1.0f) and 1 coordinate descent pass for 18x speedup
+        static const float scales[1] = { 1.0f };
         uint8_t cand[8*7];
         float best_err = INFINITY;
         float best_d = rms;
-        for (int si = 0; si < 3; ++si) {
+        for (int si = 0; si < 1; ++si) {
             float yn[QK_TQP];
             for (int j = 0; j < QK_TQP; j++) {
                 yn[j] = x[j] * scales[si] / rms;
             }
             memset(cand, 0, qs_bytes);
 
-            for (int pass = 0; pass < 6; ++pass) {
+            for (int pass = 0; pass < 1; ++pass) {
                 for (int t = 0; t < nsteps; ++t) {
                     float best = INFINITY;
                     uint32_t best_v = 0;

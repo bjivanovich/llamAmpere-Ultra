@@ -73,6 +73,8 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         super().set_gguf_parameters()
         hp = self.hparams
 
+        self.gguf_writer.add_uint32("agention.trellis.state_bits", 15)
+
         self.gguf_writer.add_hyper_connection_count(hp["hc_count"])
         self.gguf_writer.add_hyper_connection_low_rank(hp["hc_lowrank"])
 

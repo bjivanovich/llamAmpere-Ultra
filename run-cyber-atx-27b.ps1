@@ -32,20 +32,16 @@ Write-Host "==========================================================" -Foregro
   --parallel 1 `
   --jinja `
   --fit off `
-  --reasoning_effort low `
+  --reasoning_effort madium `
   --cache-prompt `
-  --cache-ram 16384 `
   --ctx-checkpoints 24 `
   --checkpoint-min-step 10240 `
-  --spec-draft-type-k q8_0 `
-  --spec-draft-type-v q8_0 `
   --spec-draft-vocab-map $vocabMap `
   --reasoning-format none `
-  --temp 0.2 `
+  --temp 1.0 `
   --top-p 0.90 `
   --top-k 40 `
   --min-p 0.05 `
-  --repeat-penalty 1.08 `
   --repeat-last-n 256 `
   --alias "Swift-1.5-Qwen3.8-27B-Uncensored-Q5_K_M" `
   --host 127.0.0.1 `
