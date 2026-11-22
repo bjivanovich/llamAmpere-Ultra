@@ -1,7 +1,8 @@
 # Runner script for Inkling 2 Mini on RTX 3090 (24GB VRAM)
 param (
     [ValidateSet("auto", "q4", "q5", "q8")]
-    [string]$Variant = "auto"
+    [string]$Variant = "auto",
+    [int]$Port = 18000
 )
 
 $ErrorActionPreference = "Stop"
@@ -75,6 +76,7 @@ if ($hasDraft) {
     Write-Host " Contexto: 262K (262,144 tokens) | KV: FP8 | Drafter: Desactivado" -ForegroundColor Magenta
     Write-Host " Velocidad Esperada: ~128 tok/s decode puro en VRAM" -ForegroundColor Green
 }
+Write-Host " Integrado con: Paseo / pi-coding-agent (puerto $Port)" -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 
 # 1. Generar tokenizer si no existe
@@ -118,5 +120,5 @@ $configJson = $configObj | ConvertTo-Json -Depth 5
 [System.IO.File]::WriteAllText($configFile, $configJson, [System.Text.Encoding]::UTF8)
 
 # 3. Lanzar el servidor API OpenAI / Anthropic
-Write-Host "[INFO] Iniciando servidor en http://127.0.0.1:18000 ..." -ForegroundColor Green
-python "$mayaDir\serve\server.py" --engine maya --config $configFile --host 127.0.0.1 --port 18000
+Write-Host "[INFO] Iniciando servidor en http://127.0.0.1:$Port ..." -ForegroundColor Green
+python "$mayaDir\serve\server.py" --engine maya --config $configFile --host 127.0.0.1 --port $Port
