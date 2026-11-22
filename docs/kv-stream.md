@@ -23,20 +23,21 @@ compute buffers, and large enough to hold your working set. See
 
 ## Operational limitations
 
-Read this before enabling the arena on a server. Three features a running
+Read this before enabling the arena on a server. Two features a running
 deployment normally has are unavailable while streaming, because the host
 cache is authoritative and the GPU holds only a mirror of it:
 
 | Feature | Behaviour with an arena | Why |
 |---|---|---|
-| **Prompt caching / `llama_state_*` save+restore** | Disabled. The server logs `prompt cache disabled: this context cannot save KV cache state` once, then **every request re-prefills its whole prompt**. | The KV cache cannot be serialized: pages live in host memory under the runtime's own layout, and `llama_kv_cache::state_write_data` refuses. |
 | **Context shift** (`--context-shift`) | Disabled at startup. `get_can_shift()` reports false, so `common_init_from_params` turns it off with `KV cache shifting is not supported for this context, disabling KV cache shifting`. Generation stops at the context limit instead of sliding the window. | K-shift rewrites K in place on the GPU; `seq_add` refuses. |
 | **Shared / copied sequences** (`seq_cp`) | Unavailable. | `seq_cp` aliases one slot into a second sequence, which the resident mirror's per-page bookkeeping does not model. Streaming already requires `-np 1`, so this mainly rules out shared-prompt and multi-slot features. |
 
-The practical cost is the first row: at long context, re-prefilling every
-request can easily outweigh the decode-side win, so the arena suits
-single-shot or long-generation workloads far better than chat-style traffic
-that would otherwise hit a warm prompt cache. Measure both before deploying.
+Prompt caching and `llama_state_*` save/restore do work with an arena: the
+streamed KV buffer is a full-size pinned host buffer that holds every cell,
+so the flat cell-order read and write are valid, and a restore resets the GPU
+resident mirror. Checked on a GB10 with q8_0/turbo3 and turbo3/turbo3: a
+6.8K-token prompt restored from the server prompt cache after a different
+request processed 4 tokens instead of 6,792, with identical greedy output.
 
 `seq_rm` **is** supported - it only edits cell bookkeeping - so ordinary
 request turnover, slot reuse and speculative-draft rollback all work
@@ -82,7 +83,7 @@ inside cache construction.
 Streamed attention picks between two CUDA code paths per (K type, V type)
 pair, independent of everything else in this document:
 
-- **`direct_attention`** - the same native turbo2/3/4 kernel (and the
+- **`direct_attention`** - the same native turbo2/3/4/5/6 kernel (and the
   classic F16/BF16/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 kernels) ordinary non-streamed
   Flash Attention already uses, adapted to read resident/streamed pages
   directly. No extra workspace, no precision loss beyond the KV type's own
@@ -105,7 +106,8 @@ because every streamed page is dequantized again on every ubatch, so the
 dequant work scales with the KV already in the cache. Prefill therefore
 goes from flat to roughly O(n^1.7) as soon as the arena is on. Measured on
 one RTX 5090 (32 GiB, Linux), Qwen3.8-27B-Q5_0, `-c 65536 -b 2048 -ub 512`,
-same prompts and server flags in both builds, prefill t/s:
+same prompts and server flags in both builds (measured with a fixed ub; card presets and `LLAMA_DEEPCTX_LADDER=1` use the
+microbatch ladder), prefill t/s:
 
 | prompt tokens | arena off | arena 1024 MiB | arena 4096 MiB |
 |---:|---:|---:|---:|
@@ -241,7 +243,8 @@ and safe while streaming (see `llama_kv_cache::seq_rm`).
 Measured on one RTX 5090 (32 GiB, Linux, `GGML_CUDA_FA_ALL_QUANTS=ON`):
 target `Qwen3.8-27B-Q5_0`, draft `mtp-Qwen3.8-27B-Q4_0`,
 `--spec-type draft-mtp`, `-c 16384 -b 2048 -ub 512 -np 1`, 96 generated
-tokens at `temperature 0`, two repetitions per cell. Decode t/s:
+tokens at `temperature 0`, two repetitions per cell (measured with a fixed ub; card presets and `LLAMA_DEEPCTX_LADDER=1` use the
+microbatch ladder). Decode t/s:
 
 **Short prompt (18 tokens - the whole cache is resident, nothing streams):**
 

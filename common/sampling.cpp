@@ -425,6 +425,25 @@ std::string common_params_sampling::print() const {
     return std::string(result);
 }
 
+// tokens of the generation prompt that the template already placed in the prompt
+static std::vector<llama_token> common_sampler_prefill_tokens(const llama_vocab * vocab, const common_params_sampling & params) {
+    std::vector<llama_token> prefill_tokens;
+    if (!params.generation_prompt.empty()) {
+        GGML_ASSERT(vocab != nullptr);
+        auto tokens = common_tokenize(vocab, params.generation_prompt, false, true);
+        for (size_t i = 0; i < tokens.size(); i++) {
+            std::string piece = common_token_to_piece(vocab, tokens[i], true);
+            if (i == 0 && std::isspace(piece[0]) && !std::isspace(params.generation_prompt[0])) {
+                // Some tokenizers will add a space before the first special token, need to exclude
+                continue;
+            }
+            LOG_DBG("%s: prefill token: %d = %s\n", __func__, tokens[i], piece.c_str());
+            prefill_tokens.push_back(tokens[i]);
+        }
+    }
+    return prefill_tokens;
+}
+
 struct common_sampler * common_sampler_init(
         const struct llama_model * model,
         struct common_params_sampling & params) {
@@ -517,20 +536,7 @@ struct common_sampler * common_sampler_init(
     }
 
     // Compute prefill tokens from the generation prompt
-    std::vector<llama_token> prefill_tokens;
-    if (!params.generation_prompt.empty()) {
-        GGML_ASSERT(vocab != nullptr);
-        auto tokens = common_tokenize(vocab, params.generation_prompt, false, true);
-        for (size_t i = 0; i < tokens.size(); i++) {
-            std::string piece = common_token_to_piece(vocab, tokens[i], true);
-            if (i == 0 && std::isspace(piece[0]) && !std::isspace(params.generation_prompt[0])) {
-                // Some tokenizers will add a space before the first special token, need to exclude
-                continue;
-            }
-            LOG_DBG("%s: prefill token: %d = %s\n", __func__, tokens[i], piece.c_str());
-            prefill_tokens.push_back(tokens[i]);
-        }
-    }
+    const std::vector<llama_token> prefill_tokens = common_sampler_prefill_tokens(vocab, params);
 
     // Feed generation prompt tokens to the grammar sampler so it advances past
     // tokens the template already placed in the prompt.
@@ -899,6 +905,7 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
         LOG_INF("%s:       total time = %10.2f ms / %5d tokens\n", __func__, (t_end_ms - data.t_start_ms), (data.n_p_eval + data.n_eval));
         LOG_INF("%s: unaccounted time = %10.2f ms / %5.1f %%      (total - sampling - prompt eval - eval) / (total)\n", __func__, t_unacc_ms, t_unacc_pc);
         LOG_INF("%s:    graphs reused = %10d\n", __func__, data.n_reused);
+        LOG_INF("%s:   graph reallocs = %10d    / %5d        (same size) / (changed size)\n", __func__, data.n_reallocs_same, data.n_reallocs_diff);
 
         common_memory_breakdown_print(ctx);
     }
@@ -1651,6 +1658,72 @@ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl) {
     return common_reasoning_budget_force(gsmpl->rbudget);
 }
 
+// fork NOCUTOFF: answer reserve
+
+int32_t common_answer_reserve(int32_t limit, int32_t reserve) {
+    if (limit <= 0 || reserve == 0) {
+        return 0;
+    }
+    if (reserve < 0) {
+        reserve = std::max(limit / 4, std::min(512, limit / 2));
+    }
+    return std::min(reserve, limit);
+}
+
+llama_sampler * common_reasoning_tracker_init(const struct llama_model * model, const common_params_sampling & params) {
+    if (params.reasoning_answer_reserve == 0 || params.reasoning_budget_start.empty() ||
+            params.reasoning_budget_end.empty() || params.reasoning_budget_forced.empty()) {
+        return nullptr;
+    }
+    if (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control) {
+        return nullptr; // common_sampler_init builds the chain's own budget sampler; closing forces that one
+    }
+    // no vocab: the tracker never runs out of budget on its own, so it never waits for UTF-8 completion
+    llama_sampler * tracker = common_reasoning_budget_init(nullptr, {params.reasoning_budget_start},
+            params.reasoning_budget_end, params.reasoning_budget_forced, INT_MAX);
+    for (const llama_token token : common_sampler_prefill_tokens(model ? llama_model_get_vocab(model) : nullptr, params)) {
+        llama_sampler_accept(tracker, token);
+    }
+    return tracker;
+}
+
+bool common_sampler_reasoning_close(struct common_sampler * gsmpl, llama_sampler ** tracker) {
+    if (!gsmpl) {
+        return false;
+    }
+    if (gsmpl->rbudget) {
+        return common_reasoning_budget_force(gsmpl->rbudget);
+    }
+    if (!tracker || !*tracker || !common_reasoning_budget_force(*tracker)) {
+        return false;
+    }
+    // the tracker has seen exactly the tokens this chain accepted, so it can take the budget sampler's place
+    gsmpl->rbudget = *tracker;
+    *tracker = nullptr;
+    gsmpl->params.backend_sampling = false;
+    // a chain that was offloaded to a backend skips its offloaded samplers on the CPU forever: continue on a CPU
+    // copy (same sampler states). The caller has already dropped the backend sampler, so the old chain is unused
+    llama_sampler * chain = llama_sampler_clone(gsmpl->chain);
+    llama_sampler_free(gsmpl->chain);
+    gsmpl->chain = chain;
+    return true;
+}
+
+llama_token common_sampler_reasoning_rescue_eog(struct common_sampler * gsmpl, llama_sampler ** tracker) {
+    if (!gsmpl || gsmpl->params.reasoning_budget_forced.empty()) {
+        return LLAMA_TOKEN_NULL;
+    }
+    const llama_sampler * think = gsmpl->rbudget ? gsmpl->rbudget : (tracker ? *tracker : nullptr);
+    if (common_reasoning_budget_get_state(think) != REASONING_BUDGET_COUNTING ||
+            !common_sampler_reasoning_close(gsmpl, tracker)) {
+        return LLAMA_TOKEN_NULL;
+    }
+    // the chain already took the end-of-generation token; it now takes the first forced token in its place
+    const llama_token first = gsmpl->params.reasoning_budget_forced.front();
+    common_sampler_accept(gsmpl, first, true);
+    return first;
+}
+
 // helpers
 
 llama_token_data_array * common_sampler_get_candidates(struct common_sampler * gsmpl, bool do_sort) {
@@ -1841,4 +1914,42 @@ std::vector<common_sampler_type> common_sampler_types_from_chars(const std::stri
     }
 
     return samplers;
+}
+
+void common_sampling_add_preserved_tokens(common_params_sampling & sampling, const llama_vocab * vocab, const std::vector<std::string> & tokens) {
+    GGML_ASSERT(vocab != nullptr);
+    for (const auto & t : tokens) {
+        auto ids = common_tokenize(vocab, t, false, true);
+        if (ids.size() == 1) {
+            sampling.preserved_tokens.insert(ids[0]);
+        }
+    }
+}
+
+void common_sampling_add_grammar_triggers(common_params_sampling & sampling, const llama_vocab * vocab, std::vector<common_grammar_trigger> triggers) {
+    GGML_ASSERT(vocab != nullptr);
+    for (auto & trigger : triggers) {
+        if (trigger.type == COMMON_GRAMMAR_TRIGGER_TYPE_WORD) {
+            const auto & word = trigger.value;
+            auto ids = common_tokenize(vocab, word, false, true);
+            if (ids.size() == 1) {
+                auto token = ids[0];
+                if (std::find(sampling.preserved_tokens.begin(), sampling.preserved_tokens.end(), (llama_token) token) == sampling.preserved_tokens.end()) {
+                    throw std::runtime_error("Grammar trigger word should be marked as preserved token: " + word);
+                }
+                common_grammar_trigger token_trigger;
+                token_trigger.type  = COMMON_GRAMMAR_TRIGGER_TYPE_TOKEN;
+                token_trigger.value = word;
+                token_trigger.token = token;
+                sampling.grammar_triggers.push_back(std::move(token_trigger));
+            } else {
+                sampling.grammar_triggers.push_back({COMMON_GRAMMAR_TRIGGER_TYPE_WORD, word});
+            }
+        } else {
+            sampling.grammar_triggers.push_back(std::move(trigger));
+        }
+    }
+    if (sampling.grammar_lazy && sampling.grammar_triggers.empty()) {
+        throw std::runtime_error("Error: no triggers set for lazy grammar!");
+    }
 }

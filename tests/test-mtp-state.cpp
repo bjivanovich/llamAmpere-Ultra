@@ -39,6 +39,7 @@
 #include "../src/llama-model.h"
 #include "../src/llama-mmap.h"
 #include "../src/llama-model-saver.h"
+#include "test-kv-writer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -176,7 +177,7 @@ struct model_geometry {
 
 static llama_model * make_model(bool no_alloc = false, const model_geometry & g = {}, llm_arch arch = LLM_ARCH_QWEN35, ggml_backend_dev_t device = nullptr) {
     gguf_context * meta = gguf_init_empty();
-    llama_model_saver ms(arch, meta);
+    test_kv_writer ms(arch, meta); // the saver no longer takes (arch, ctx)
     ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE, llm_arch_name(arch));
     ms.add_kv(LLM_KV_VOCAB_SIZE, g.vocab);
     ms.add_kv(LLM_KV_CONTEXT_LENGTH, uint32_t(2048));
@@ -256,7 +257,7 @@ struct contexts {
             common_speculative_type type = COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, uint32_t ubatch_size = 0, uint32_t parallel = 2, uint32_t context_per_seq = 4096, llama_model * draft_model = nullptr,
             const char * draft_vocab_map = nullptr, bool backend_sampling = true,
             ggml_backend_sched_eval_callback eval_callback = nullptr, void * eval_user_data = nullptr, int draft_max = 4,
-            bool tail_chunks = false) {
+            bool tail_chunks = false, uint32_t draft_window = 0, bool kv_unified = false) {
         llama_context_params cp = llama_context_default_params();
         cp.cb_eval = eval_callback;
         cp.cb_eval_user_data = eval_user_data;
@@ -264,7 +265,7 @@ struct contexts {
         cp.n_ubatch = ubatch_size ? ubatch_size : batch_size;
         cp.n_seq_max = parallel;
         cp.n_ctx = context_per_seq * parallel;
-        cp.kv_unified = false;
+        cp.kv_unified = kv_unified;
         cp.n_rs_seq = tail_chunks ? 8 : 4;
         cp.n_threads = cp.n_threads_batch = 2;
         cp.offload_kqv = model->n_devices() > 0;
@@ -286,6 +287,8 @@ struct contexts {
         cp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
         cp.ctx_other = tgt;
         cp.draft_vocab_map = draft_vocab_map;
+        cp.draft_attn_window = (int32_t) draft_window;
+        cp.draft_attn_sink = draft_window ? 4 : 0;
         cp.n_rs_seq = 0;
         if (tail_chunks) {
             cp.n_outputs_max = 8;
@@ -491,6 +494,66 @@ static schedule generate(contexts & ctx, llama_seq_id seq, llama_pos & pos, int 
         require(llama_memory_seq_rm(llama_get_memory(ctx.dft), seq, pos, -1), "draft rollback");
     }
     return result;
+}
+
+// [KVRESTORE] Two sequences share one unified MTP draft ring (--spec-draft-window with --kv-unified). Sequence 0
+// prefills alone and fills the whole ring; its server-style checkpoint (target PARTIAL_ONLY, drafter PARTIAL_ONLY |
+// KEEP_LAYOUT) then carries every ring cell, masked ones included. Sequence 1 prefills next and takes most of the
+// ring. Restoring sequence 0 must still succeed (it used to fail: "failed to find N available cells") and draft
+// exactly what an uninterrupted sequence 0 drafts.
+static void run_draft_ring_restore(llama_model * model) {
+    const cache_config config { "draft ring", GGML_TYPE_F16, GGML_TYPE_F16 };
+    const uint32_t window = 64;
+    const llama_pos n_prompt = 384;
+    const auto flags_tgt = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+    const auto flags_dft = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT;
+    const auto get = [](llama_context * ctx, llama_seq_id seq, llama_state_seq_flags flags) {
+        std::vector<uint8_t> state(llama_state_seq_get_size_ext(ctx, seq, flags));
+        require(!state.empty(), "ring checkpoint state exists");
+        require(llama_state_seq_get_data_ext(ctx, state.data(), state.size(), seq, flags) == state.size(), "save ring checkpoint");
+        return state;
+    };
+
+    schedule reference;
+    {
+        contexts ctx(model, config, 32, COMMON_SPECULATIVE_TYPE_DRAFT_MTP, 0, 2, 1024, nullptr, nullptr, true,
+                nullptr, nullptr, 4, false, window, true);
+        prefill(ctx, 0, n_prompt - 1, 0);
+        llama_pos pos = n_prompt - 1;
+        reference = generate(ctx, 0, pos, 0, 6);
+    }
+
+    contexts ctx(model, config, 32, COMMON_SPECULATIVE_TYPE_DRAFT_MTP, 0, 2, 1024, nullptr, nullptr, true,
+            nullptr, nullptr, 4, false, window, true);
+    prefill(ctx, 0, n_prompt - 1, 0);
+    const auto tgt0 = get(ctx.tgt, 0, flags_tgt);
+    const auto dft0 = get(ctx.dft, 0, flags_dft);
+    std::vector<uint8_t> spec0;
+    require(common_speculative_get_state(ctx.spec, 0, spec0), "save MTP host state");
+
+    // sequence 1 takes the ring cells sequence 0 no longer attends to
+    for (llama_pos from = 0; from < n_prompt; ) {
+        llama_tokens tokens;
+        const llama_pos end = std::min<llama_pos>(from + 32, n_prompt);
+        for (llama_pos p = from; p < end; ++p) {
+            tokens.push_back(token_at(p + 5));
+        }
+        process(ctx, tokens, from, 1);
+        from = end;
+    }
+
+    // what the server does on a rollback: load the checkpoint over the live caches
+    require(llama_state_seq_set_data_ext(ctx.tgt, tgt0.data(), tgt0.size(), 0, flags_tgt) == tgt0.size(),
+            "restore the target checkpoint of sequence 0");
+    require(llama_state_seq_set_data_ext(ctx.dft, dft0.data(), dft0.size(), 0, flags_dft) == dft0.size(),
+            "restore the draft ring checkpoint of sequence 0 after sequence 1 wrote the ring");
+    require(common_speculative_restore_state(ctx.spec, 0, spec0), "restore MTP host state");
+    require(llama_memory_seq_pos_max(llama_get_memory(ctx.dft), 1) == n_prompt - 1, "sequence 1 keeps its draft window");
+
+    llama_pos pos = n_prompt - 1;
+    const schedule restored = generate(ctx, 0, pos, 0, 6);
+    require_schedule(restored, reference, "restored ring drafts like an uninterrupted sequence");
+    printf("DRAFT_RING_RESTORE PASS: window %u, prompt %d, checkpoint %zu bytes\n", window, n_prompt - 1, dft0.size());
 }
 
 struct prefill_env_restore {
@@ -2501,7 +2564,7 @@ static void run_draft_vocab_reserve(llama_model * model) {
         for (bool reserve : { false, true }) {
             llm_graph_result result(32);
             llm_graph_params params {};
-            params.arch = model->arch;
+            params.model = model; // upstream: llm_graph_params carries the model, not the arch
             params.hparams = model->hparams;
             params.gtype = LLM_GRAPH_TYPE_DECODER_MTP;
             params.res = &result;
@@ -2857,8 +2920,8 @@ static void run_common_sampler(llama_model * model) {
 
 // fork (bookkeep): compare production range removal with a physical-cell scan.
 static void run_kv_removal_metadata(llama_model * model) {
-    llama_kv_cache cache(*model, model->hparams, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, false, true,
-            16, 3, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, [](uint32_t il) { return il == 1; }, nullptr, nullptr);
+    llama_kv_cache cache(*model, /*no_alloc*/ false, model->hparams, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, false, true,
+            16, 3, 0, LLAMA_SWA_TYPE_NONE, nullptr, [](uint32_t il) { return il == 1; }, nullptr, nullptr);
     const std::vector<uint32_t> slots = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14, 15, 12 };
     const llama_pos pos_by_slot[] = { 30, 0, 8, 4, 5, 2, 9, 3, 1, 5, 7, 12, 6, -1, 15, 5 };
     std::vector<llama_token> tokens(slots.size());
@@ -2994,8 +3057,8 @@ static void run_kv_removal_metadata(llama_model * model) {
 }
 
 static void run_scratch_empty_region(llama_model * model) {
-    llama_kv_cache cache(*model, model->hparams, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, false, true,
-            1, 1, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, [](uint32_t il) { return il == 1; }, nullptr, nullptr);
+    llama_kv_cache cache(*model, /*no_alloc*/ false, model->hparams, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, false, true,
+            1, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, [](uint32_t il) { return il == 1; }, nullptr, nullptr);
     const auto layers = cache.get_layer_ids();
     require(layers.size() == 1, "empty scratch fixture has one attention layer");
     const auto * key = cache.get_k_storage(layers[0]);
@@ -3358,7 +3421,7 @@ static void run_weight_borrow(llama_model * source, bool cuda = false, bool pin_
     saver.add_tensors_from_model();
     const bool recurrent[] = { true, false, false };
     gguf_set_arr_data(saver.gguf_ctx, saver.llm_kv(LLM_KV_ATTENTION_RECURRENT_LAYERS).c_str(), GGUF_TYPE_BOOL, recurrent, 3);
-    saver.save(file.get());
+    require(gguf_write_to_file_ptr(saver.gguf_ctx, file.get(), false), "write borrowed-weight fixture"); // saver.save(FILE *) was removed
     fflush(file.get());
     llama_model_params mp = llama_model_default_params();
     ggml_backend_dev_t devices[] = { nullptr };
@@ -3743,6 +3806,12 @@ int main(int argc, char ** argv) {
         model = make_model();
         if (argc == 3 && std::strcmp(argv[1], "--memoryless-state-only") == 0) {
             run_memoryless_state(model, argv[2]);
+            llama_model_free(model);
+            llama_backend_free();
+            return 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--draft-ring-restore-only") == 0) {
+            run_draft_ring_restore(model);
             llama_model_free(model);
             llama_backend_free();
             return 0;
