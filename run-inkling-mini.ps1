@@ -1,4 +1,7 @@
 # Runner script for Inkling 2 Mini on RTX 3090 (24GB VRAM)
+# pi-coding-agent integration: ~/.pi/agent/models.json must have inkling-2-mini ONLY
+# under the "inkling-local" provider (port 18000). Do NOT add it to "local-llm" (port 8080)
+# or pi will route requests to the wrong port.
 param (
     [ValidateSet("auto", "q4", "q5", "q8")]
     [string]$Variant = "auto",
