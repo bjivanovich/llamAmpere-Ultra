@@ -8,6 +8,13 @@ param (
 $ErrorActionPreference = "Stop"
 
 $mayaDir = "C:\Users\bj_iv\Desktop\maya-inkling-mini"
+
+# Use the maya venv python (has jinja2, regex, numpy, pillow, aiohttp, etc.)
+# Falls back to system python if the venv does not exist yet.
+$mayaPython = "$mayaDir\.venv\Scripts\python.exe"
+if (-not (Test-Path $mayaPython)) {
+    $mayaPython = (Get-Command python -ErrorAction Stop).Source
+}
 $tokenizerDir = "$mayaDir\ik2\tokenizer"
 $configDir = "$mayaDir\configs"
 $configFile = "$configDir\inkling-2-mini.json"
@@ -82,7 +89,7 @@ Write-Host "==========================================================" -Foregro
 # 1. Generar tokenizer si no existe
 if (!(Test-Path "$tokenizerDir\tokenizer.json")) {
     Write-Host "[INFO] Generando tokenizer para Inkling 2..." -ForegroundColor Cyan
-    python "$mayaDir\tools\strata_tokenizer.py" --gguf $selectedModel --out "$mayaDir\ik2" --chat-template "$mayaDir\tools\ik2\chat_template.jinja" --check
+    & $mayaPython "$mayaDir\tools\strata_tokenizer.py" --gguf $selectedModel --out "$mayaDir\ik2" --chat-template "$mayaDir\tools\ik2\chat_template.jinja" --check
 }
 
 # 2. Configurar args dinamicamente segun la presencia de modelo y drafter
@@ -121,4 +128,4 @@ $configJson = $configObj | ConvertTo-Json -Depth 5
 
 # 3. Lanzar el servidor API OpenAI / Anthropic
 Write-Host "[INFO] Iniciando servidor en http://127.0.0.1:$Port ..." -ForegroundColor Green
-python "$mayaDir\serve\server.py" --engine maya --config $configFile --host 127.0.0.1 --port $Port
+& $mayaPython "$mayaDir\serve\server.py" --engine maya --config $configFile --host 127.0.0.1 --port $Port
