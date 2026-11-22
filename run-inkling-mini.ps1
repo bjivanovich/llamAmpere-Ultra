@@ -1,4 +1,9 @@
-# Runner script for Inkling 2 Mini on RTX 3090 (24GB VRAM) via Maya-ik2 Engine
+# Runner script for Inkling 2 Mini on RTX 3090 (24GB VRAM)
+param (
+    [ValidateSet("auto", "q4", "q5", "q8")]
+    [string]$Variant = "auto"
+)
+
 $ErrorActionPreference = "Stop"
 
 $mayaDir = "C:\Users\bj_iv\Desktop\maya-inkling-mini"
@@ -6,35 +11,63 @@ $tokenizerDir = "$mayaDir\ik2\tokenizer"
 $configDir = "$mayaDir\configs"
 $configFile = "$configDir\inkling-2-mini.json"
 
-# Detect model file in D:\models
-$candidateModels = @(
-    "D:\models\Inkling-2-Mini-UD-Q4_K_XL-Abliterated.gguf",
-    "D:\models\Inkling-2-Mini-UD-Q4_K_XL.gguf",
-    "D:\models\Inkling-2-Mini-UD-Q8_K_XL-Abliterated.gguf",
-    "D:\models\Inkling-2-Mini-Q5_K_M.gguf"
-)
+# Model paths in D:\models
+$modelQ4 = "D:\models\Inkling-2-Mini-UD-Q4_K_XL-Abliterated.gguf"
+$modelQ8 = "D:\models\Inkling-2-Mini-UD-Q8_K_XL-Abliterated.gguf"
+$modelQ5 = "D:\models\Inkling-2-Mini-Q5_K_M.gguf"
 
-$modelPath = $null
-foreach ($m in $candidateModels) {
-    if (Test-Path $m) {
-        $modelPath = $m
-        break
+# Selection logic
+$selectedModel = $null
+if ($Variant -eq "q4") {
+    $selectedModel = $modelQ4
+} elseif ($Variant -eq "q8") {
+    $selectedModel = $modelQ8
+} elseif ($Variant -eq "q5") {
+    $selectedModel = $modelQ5
+} else {
+    # Auto: default to Q4 if available (the only format fitting 100% in 24GB VRAM with NVFP4)
+    if (Test-Path $modelQ4) {
+        $selectedModel = $modelQ4
+    } elseif (Test-Path $modelQ5) {
+        $selectedModel = $modelQ5
+    } elseif (Test-Path $modelQ8) {
+        $selectedModel = $modelQ8
     }
 }
 
-if (-not $modelPath) {
-    Write-Host "[ERROR] No se encontro ningun modelo Inkling en D:\models\" -ForegroundColor Red
-    Write-Host "Ejecuta primero: .\download-inkling-mini.ps1" -ForegroundColor Yellow
+if (-not (Test-Path $selectedModel)) {
+    Write-Host "[ERROR] El modelo seleccionado no existe: $selectedModel" -ForegroundColor Red
+    exit 1
+}
+
+$modelLeaf = Split-Path $selectedModel -Leaf
+
+Write-Host "==========================================================" -ForegroundColor Cyan
+Write-Host " Inkling 2 Mini Runner - RTX 3090 (24GB VRAM)" -ForegroundColor Green
+Write-Host " Modelo Seleccionado: $modelLeaf" -ForegroundColor Yellow
+Write-Host "==========================================================" -ForegroundColor Cyan
+
+# Check engine compatibility for Q5 / Q8
+if ($modelLeaf -like "*Q5_K*") {
+    Write-Host "[AVISO TECNICO] La variante Q5_K_M utiliza bloques de 256 elementos (Q5_K)" -ForegroundColor Yellow
+    Write-Host "La dimension intermedia de los expertos en Inkling es 1152 (no divisible por 256)." -ForegroundColor Yellow
+    Write-Host "El motor maya-ik2 requiere alineacion exacta a bloques NVFP4 (64) o Q8 (32)." -ForegroundColor Yellow
+    Write-Host "Para utilizar Q5 se requiere el backend generico de llama.cpp." -ForegroundColor Yellow
+    Write-Host "Se recomienda utilizar la version UD-Q4_K_XL para 128 tok/s en VRAM." -ForegroundColor Green
+    exit 1
+}
+
+if ($modelLeaf -like "*Q8_K*") {
+    Write-Host "[AVISO TECNICO] La variante UD-Q8_K_XL incluye capas y pesos en BF16" -ForegroundColor Yellow
+    Write-Host "El motor maya-ik2 esta optimizado exclusivamente para bloques cuantizados." -ForegroundColor Yellow
+    Write-Host "Tanto Q4 como Q8 comparten exactamente los mismos expertos NVFP4 originales." -ForegroundColor Yellow
+    Write-Host "Se recomienda utilizar la version UD-Q4_K_XL para 128 tok/s en VRAM." -ForegroundColor Green
     exit 1
 }
 
 $draftPath = "D:\models\mtp.safetensors"
 $hasDraft = Test-Path $draftPath
 
-Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host " Iniciando Inkling 2 Mini (26B Looped MoE - Maya Engine)" -ForegroundColor Green
-Write-Host " Hardware: RTX 3090 (24GB VRAM) - 100% en VRAM (sm_86)" -ForegroundColor Yellow
-Write-Host " Modelo detectado: $(Split-Path $modelPath -Leaf)" -ForegroundColor Green
 if ($hasDraft) {
     Write-Host " Contexto: 262K (262,144 tokens) | KV: FP8 | Drafter: DSpark MTP" -ForegroundColor Magenta
     Write-Host " Velocidad Esperada: 150-210 tok/s con Drafter especulativo" -ForegroundColor Green
@@ -47,11 +80,11 @@ Write-Host "==========================================================" -Foregro
 # 1. Generar tokenizer si no existe
 if (!(Test-Path "$tokenizerDir\tokenizer.json")) {
     Write-Host "[INFO] Generando tokenizer para Inkling 2..." -ForegroundColor Cyan
-    python "$mayaDir\tools\strata_tokenizer.py" --gguf $modelPath --out "$mayaDir\ik2" --chat-template "$mayaDir\tools\ik2\chat_template.jinja" --check
+    python "$mayaDir\tools\strata_tokenizer.py" --gguf $selectedModel --out "$mayaDir\ik2" --chat-template "$mayaDir\tools\ik2\chat_template.jinja" --check
 }
 
 # 2. Configurar args dinamicamente segun la presencia de modelo y drafter
-$modelPathForward = $modelPath.Replace('\', '/')
+$modelPathForward = $selectedModel.Replace('\', '/')
 $engineArgs = @(
     "--model", $modelPathForward,
     "--max-context", "262144"
