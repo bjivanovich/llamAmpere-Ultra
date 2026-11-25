@@ -62,6 +62,46 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     }
     LLAMA_LOG_INFO("%s: DFlash extract_layers = [%s]\n", __func__, layers.c_str());
 
+    // Inkling2 DSpark backbone: per-layer target feature mixtures, separate context K/V projections, recurrent markov head
+    ml.get_key(LLM_KV_DSPARK_MARKOV_RANK, hparams.dspark_markov_rank, false);
+    if (hparams.dspark_markov_rank > 0) {
+        if (target_layer_ids.empty() || target_layer_ids.size() > LLAMA_MAX_LAYERS + 1 ||
+                target_layer_ids.size() * (uint64_t) hparams.n_embd > UINT32_MAX) {
+            throw std::runtime_error("invalid DFlash target feature dimensions");
+        }
+        ml.get_key(LLM_KV_VOCAB_SIZE, hparams.n_vocab_padded);
+        ml.get_key(LLM_KV_VOCAB_SIZE_UNPADDED, hparams.n_vocab_unpadded);
+        ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa);
+        ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.is_swa_impl);
+        uint32_t n_pattern = 0;
+        ml.get_arr_n(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, n_pattern);
+        if (hparams.dflash_block_size != 8 ||
+                hparams.dspark_markov_rank > hparams.n_embd || !hparams.n_swa || hparams.n_swa >= INT32_MAX ||
+                n_pattern != hparams.n_layer() || target_layer_ids.size() < 2 ||
+                target_layer_ids.front() < 0 || target_layer_ids.back() > LLAMA_MAX_LAYERS ||
+                std::adjacent_find(target_layer_ids.begin(), target_layer_ids.end(), std::greater_equal<int32_t>()) != target_layer_ids.end() ||
+                !hparams.n_vocab_unpadded || hparams.n_vocab_unpadded > hparams.n_vocab_padded || hparams.n_vocab_unpadded > (1u << 24) ||
+                !std::isfinite(hparams.f_norm_rms_eps) || hparams.f_norm_rms_eps <= 0 ||
+                !std::isfinite(hparams.f_final_logit_softcapping) || hparams.f_final_logit_softcapping <= 0) {
+            throw std::runtime_error("invalid Inkling2 DSpark metadata");
+        }
+        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+            if (!hparams.n_head_kv(il) || hparams.n_head(il) % hparams.n_head_kv(il) ||
+                    hparams.n_embd_head_k(il) != hparams.n_embd_head_v(il) || !hparams.n_ff(il) ||
+                    hparams.n_rot(il) != hparams.n_embd_head_k(il) || hparams.n_rot(il) % 2) {
+                throw std::runtime_error("invalid Inkling2 DSpark attention dimensions");
+            }
+        }
+        // the anchor row includes the anchor and the window before it
+        hparams.n_swa += 1;
+        hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+        hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
+        hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+
+        type = LLM_TYPE_UNKNOWN;
+        return;
+    }
+
     // DeepSeek-V4 DSpark backbone: stages are full DSV4 blocks, uniform sliding window (the draft KV ring)
     ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT, hparams.dsv4_hc_mult, false);
     if (hparams.dsv4_hc_mult > 0) {
@@ -159,6 +199,48 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
 void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     LLAMA_LOAD_LOCALS;
+
+    // Inkling2 DSpark shares the target's embeddings and lm head and has no fc encoder
+    if (hparams.dspark_markov_rank > 0) {
+        const int64_t rank = hparams.dspark_markov_rank;
+        if (hparams.n_vocab_unpadded != (uint32_t) n_vocab) {
+            throw std::runtime_error("Inkling2 DSpark vocabulary size mismatch");
+        }
+        output_norm         = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,        "weight"), {n_embd}, 0);
+        dspark_mask_embd    = create_tensor(tn(LLM_TENSOR_DSPARK_MASK_EMBD,   "weight"), {n_embd}, 0);
+        dspark_fuse         = create_tensor(tn(LLM_TENSOR_DSPARK_FUSE,        "weight"), {(int64_t) target_layer_ids.size(), n_layer + 1}, 0);
+        dspark_norm         = create_tensor(tn(LLM_TENSOR_DSPARK_NORM,        "weight"), {n_embd}, 0);
+        dspark_markov_w1    = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W1,   "weight"), {rank, hparams.n_vocab_padded}, 0);
+        dspark_joint_proj   = create_tensor(tn(LLM_TENSOR_DSPARK_JOINT_PROJ,  "weight"), {2*rank + 2*n_embd, 3*rank}, 0);
+        dspark_joint_proj_b = create_tensor(tn(LLM_TENSOR_DSPARK_JOINT_PROJ,  "bias"),   {3*rank}, 0);
+        dspark_hidden_out   = create_tensor(tn(LLM_TENSOR_DSPARK_HIDDEN_OUT,  "weight"), {rank, n_embd}, 0);
+        dspark_hidden_out_b = create_tensor(tn(LLM_TENSOR_DSPARK_HIDDEN_OUT,  "bias"),   {n_embd}, 0);
+        // optional, offline: the target lm head folded through hidden_out (ink_dspark_fold.py)
+        dspark_head_fold    = create_tensor(tn(LLM_TENSOR_DSPARK_HIDDEN_OUT,  "fold"),   {rank, hparams.n_vocab_padded}, TENSOR_NOT_REQUIRED);
+        dspark_head_fold_b  = create_tensor(tn(LLM_TENSOR_DSPARK_HIDDEN_OUT,  "fold_bias"), {hparams.n_vocab_padded}, dspark_head_fold ? 0 : TENSOR_NOT_REQUIRED);
+        for (int i = 0; i < n_layer; ++i) {
+            auto & l = layers[i];
+            const int64_t hd = hparams.n_embd_head_k(i);
+            const int64_t q  = hd*hparams.n_head(i);
+            const int64_t kv = hd*hparams.n_head_kv(i);
+            l.attn_norm       = create_tensor(tn(LLM_TENSOR_ATTN_NORM,       "weight", i), {n_embd}, 0);
+            l.ffn_norm        = create_tensor(tn(LLM_TENSOR_FFN_NORM,        "weight", i), {n_embd}, 0);
+            l.dflare_norm     = create_tensor(tn(LLM_TENSOR_DFLARE_NORM,     "weight", i), {n_embd}, 0);
+            l.wq              = create_tensor(tn(LLM_TENSOR_ATTN_Q,          "weight", i), {n_embd, q}, 0);
+            l.wk              = create_tensor(tn(LLM_TENSOR_ATTN_K,          "weight", i), {n_embd, kv}, 0);
+            l.wv              = create_tensor(tn(LLM_TENSOR_ATTN_V,          "weight", i), {n_embd, kv}, 0);
+            l.wo              = create_tensor(tn(LLM_TENSOR_ATTN_OUT,        "weight", i), {q, n_embd}, 0);
+            l.attn_k_ctx      = create_tensor(tn(LLM_TENSOR_ATTN_K_CTX,      "weight", i), {n_embd, kv}, 0);
+            l.attn_v_ctx      = create_tensor(tn(LLM_TENSOR_ATTN_V_CTX,      "weight", i), {n_embd, kv}, 0);
+            l.attn_q_norm     = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM,     "weight", i), {hd}, 0);
+            l.attn_k_norm     = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM,     "weight", i), {hd}, 0);
+            l.attn_k_ctx_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_CTX_NORM, "weight", i), {hd}, 0);
+            l.ffn_gate        = create_tensor(tn(LLM_TENSOR_FFN_GATE,        "weight", i), {n_embd, hparams.n_ff(i)}, 0);
+            l.ffn_up          = create_tensor(tn(LLM_TENSOR_FFN_UP,          "weight", i), {n_embd, hparams.n_ff(i)}, 0);
+            l.ffn_down        = create_tensor(tn(LLM_TENSOR_FFN_DOWN,        "weight", i), {hparams.n_ff(i), n_embd}, 0);
+        }
+        return;
+    }
 
     const int64_t n_embd_inp = hparams.n_embd_inp_enc();
 
@@ -1909,12 +1991,454 @@ llama_model_dflash::graph_mistral_large4::graph_mistral_large4(const llm_graph_p
     }
 }
 
+// Inkling2 DSpark markov head step: GRU-style recurrent cell over [state, w1[prev], hidden, context], its latent
+// is projected to n_embd and scored by the target's lm head as a bias on the backbone logits, then softcapped.
+// When shortlist_ids != nullptr, scores only the shortlisted rows of dspark_head_fold (via MUL_MAT_ID, fused by
+// ggml-cuda dspark-head.cu with zero duplicate weight copies) using pre-gathered fold_bias_sl and base_sl.
+static ggml_tensor * build_inkling2_head(llm_graph_context & g, const llama_model & model, const llama_model & target,
+        ggml_tensor * prev, ggml_tensor * & state, ggml_tensor * hidden, ggml_tensor * base, ggml_tensor * context,
+        ggml_tensor * shortlist_ids = nullptr, ggml_tensor * fold_bias_sl = nullptr, bool fast_graph = false) {
+    auto * ctx0 = g.ctx0;
+    const int64_t rank = model.hparams.dspark_markov_rank;
+    auto * joint = ggml_concat(ctx0, state, ggml_get_rows(ctx0, model.dspark_markov_w1, prev), 0);
+    joint = ggml_concat(ctx0, joint, ggml_concat(ctx0, hidden, context, 0), 0);
+    auto * joint_raw = g.build_lora_mm(model.dspark_joint_proj, joint);
+    auto * joint_b   = ggml_add(ctx0, joint_raw, model.dspark_joint_proj_b);
+    const auto chunk = [&](int64_t j) {
+        return ggml_cont(ctx0, ggml_view_2d(ctx0, joint_b, rank, joint_b->ne[1], joint_b->nb[1], j*rank*joint_b->nb[0]));
+    };
+    auto * gate      = ggml_sigmoid(ctx0, chunk(0));
+    auto * candidate = ggml_tanh(ctx0, chunk(1));
+    state = ggml_add(ctx0, candidate, ggml_mul(ctx0, gate, ggml_sub(ctx0, state, candidate)));
+    auto * latent     = ggml_tanh(ctx0, chunk(2));
+    if (fast_graph) {
+        // Keep the GRU update run contiguous in cgraph so ggml-cuda dspark-head.cu fuses it into 1 launch.
+        ggml_build_forward_expand(g.gf, state);
+        ggml_build_forward_expand(g.gf, latent);
+    }
+    // folded head (lm_head . hidden_out, precomputed): reads [rank, n_vocab] instead of the whole lm head per step
+    static const bool use_fold = [] { const char * e = getenv("LLAMA_DSPARK_HEAD_FOLD"); return !e || atoi(e) != 0; }();
+    ggml_tensor * bias = nullptr;
+    if (use_fold && model.dspark_head_fold) {
+        if (shortlist_ids != nullptr && fold_bias_sl != nullptr) {
+            const int64_t n_sel = shortlist_ids->ne[0];
+            const int64_t nb    = latent->ne[1];
+            ggml_tensor * fold_rows = ggml_reshape_3d(ctx0, model.dspark_head_fold,
+                    model.dspark_head_fold->ne[0], 1, model.dspark_head_fold->ne[1]);
+            ggml_tensor * ids_b = ggml_view_2d(ctx0, shortlist_ids, n_sel, 1, shortlist_ids->nb[1], 0);
+            if (nb > 1) {
+                ids_b->ne[1] = nb; // broadcast shortlist ids across sequences
+                ids_b->nb[1] = 0;
+            }
+            ggml_tensor * lat_3d = ggml_reshape_3d(ctx0, latent, latent->ne[0], 1, nb);
+            bias = ggml_reshape_2d(ctx0, ggml_mul_mat_id(ctx0, fold_rows, lat_3d, ids_b), n_sel, nb);
+            ggml_prec_set_acc(bias, GGML_PREC_F32);
+            bias = ggml_add(ctx0, bias, fold_bias_sl);
+        } else {
+            bias = g.build_lora_mm(model.dspark_head_fold, latent);
+            ggml_prec_set_acc(bias, GGML_PREC_F32);
+            bias = ggml_add(ctx0, bias, model.dspark_head_fold_b);
+        }
+    } else {
+        auto * correction = ggml_add(ctx0, g.build_lora_mm(model.dspark_hidden_out, latent), model.dspark_hidden_out_b);
+        bias = g.build_lora_mm(target.output, correction, target.output_s);
+        ggml_prec_set_acc(bias, GGML_PREC_F32);
+    }
+    if (bias->ne[0] != base->ne[0]) {
+        bias = ggml_cont(ctx0, ggml_view_2d(ctx0, bias, base->ne[0], bias->ne[1], bias->nb[1], 0));
+    }
+    auto * logits = ggml_add(ctx0, base, bias);
+    const float cap = model.hparams.f_final_logit_softcapping;
+    return ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, logits, 1.0f/cap)), cap);
+}
+
+// token input of an Inkling2 draft block; the context feature rows (embd_state) are only read when the batch has them
+// (warmup / backbone-only batches carry none), and a graph is never reused across the two kinds
+class llm_graph_input_inkling2_draft : public llm_graph_input_embd_h {
+public:
+    llm_graph_input_inkling2_draft(int64_t n_embd, bool has_state) : llm_graph_input_embd_h(n_embd, n_embd), has_state(has_state) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        if (noise && noise_src) {
+            ggml_backend_tensor_set(noise, noise_src, 0, ggml_nbytes(noise));
+        }
+        if (has_state) {
+            llm_graph_input_embd_h::set_input(ubatch);
+            return;
+        }
+        GGML_ASSERT(ubatch->token);
+        ggml_backend_tensor_set(tokens, ubatch->token, 0, ubatch->n_tokens*ggml_element_size(tokens));
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        const bool state = params.ubatch.embd_state != nullptr;
+        if (state != has_state || !params.ubatch.token || tokens->ne[0] != params.ubatch.n_tokens) {
+            return false;
+        }
+        if ((params.cparams.dspark_noise != nullptr) != (noise != nullptr)) {
+            return false;
+        }
+        if (has_state && !llm_graph_input_embd_h::can_reuse(params)) {
+            return false;
+        }
+        // [T5-IDLE] H4: refresh noise pointer on graph reuse (dspark_noise buffer may reallocate or update per round)
+        if (noise != nullptr) {
+            noise_src = params.cparams.dspark_noise;
+        }
+        return true;
+    }
+
+    const bool has_state;
+    // INKSPEC sampled walk: Gumbel noise F32 [K, n_blocks, walk], copied from the context at set_input
+    ggml_tensor * noise = nullptr;
+    const float * noise_src = nullptr;
+};
+
+// Inkling2 DSpark (#32218, greedy path):
+// - embd batch: mix the target features per draft layer (softmax fuse weights), write context K/V to the cache,
+//   output the f_rnn mixture (h_nextn) that the driver keeps per position as the markov head's context
+// - token batch: decode the [anchor, mask_1, ...] block non-causally, then walk the markov head over the block
+//   slots with the first-maximum token of each slot as the next slot's previous token
+llama_model_dflash::graph_inkling2::graph_inkling2(const llm_graph_params & params) : llm_graph_context(params) {
+    auto * positions = build_inp_pos();
+    auto * attn = build_attn_inp_kv_iswa();
+    const int64_t rank    = hparams.dspark_markov_rank;
+    const int64_t ntarget = model.target_layer_ids.size();
+    const auto mix = [&](ggml_tensor * features, int row, ggml_tensor * norm) {
+        auto * weights = ggml_soft_max(ctx0, ggml_view_1d(ctx0, model.dspark_fuse, ntarget, row*model.dspark_fuse->nb[1]));
+        auto * x = ggml_reshape_3d(ctx0, features, n_embd, ntarget, n_tokens);
+        x = ggml_cont(ctx0, ggml_permute(ctx0, x, 1, 0, 2, 3));
+        x = ggml_sum_rows(ctx0, ggml_mul(ctx0, x, weights));
+        return build_norm(ggml_reshape_2d(ctx0, x, n_embd, n_tokens), norm, nullptr, LLM_NORM_RMS, row == n_layer ? -1 : row);
+    };
+
+    static const bool fast_graph = [] { const char * e = getenv("LLAMA_DSPARK_FAST_GRAPH"); return !e || atoi(e) != 0; }();
+    static const bool use_shortlist_env = [] { const char * e = getenv("LLAMA_DSPARK_SHORTLIST"); return !e || atoi(e) != 0; }();
+    static const bool use_fold_env = [] { const char * e = getenv("LLAMA_DSPARK_HEAD_FOLD"); return !e || atoi(e) != 0; }();
+
+    ASSERT_EMBD_OR_TOKEN(ubatch);
+    if (ubatch.embd || ubatch.embd_row) {
+        auto inp = std::make_unique<llm_graph_input_embd>(hparams.n_embd_inp_enc());
+        auto * features = build_inp_target_features(*this, *inp, hparams.n_embd_inp_enc());
+        res->add_input(std::move(inp));
+        for (int il = 0; il < n_layer; ++il) {
+            const auto & l = model.layers[il];
+            const int64_t hd = hparams.n_embd_head_k(il);
+            const int64_t nk = hparams.n_head_kv(il);
+            auto * context = mix(features, il, l.dflare_norm);
+            cb(context, "dspark_context", il);
+            auto * k_mm = build_lora_mm(l.attn_k_ctx, context);
+            auto * v_mm = build_lora_mm(l.attn_v_ctx, context);
+            if (fast_graph && (n_tokens == 1 || (n_tokens >= 5 && n_tokens <= 8))) {
+                // Keep k_ctx and v_ctx adjacent after dflare_norm so INKGLUE NORMQ/MMGV fuses both in one launch.
+                ggml_build_forward_expand(gf, k_mm);
+                ggml_build_forward_expand(gf, v_mm);
+            }
+            auto * k = ggml_reshape_3d(ctx0, k_mm, hd, nk, n_tokens);
+            auto * v = ggml_reshape_3d(ctx0, v_mm, hd, nk, n_tokens);
+            k = build_norm(k, l.attn_k_ctx_norm, nullptr, LLM_NORM_RMS, il);
+            k = build_rope(k, positions, il);
+            const bool swa = hparams.is_swa(il);
+            if (!swa && attn->self_sj_kvarn_desc != nullptr) {
+                // INKKV: SJ-KVaRN full-attention half, 128-wide heads stored as 256-wide pairs
+                build_sj_pair_store(attn, k, v, il);
+                continue;
+            }
+            const auto * kv = swa ? attn->mctx->get_swa() : attn->mctx->get_base();
+            auto * k_rot = swa ? attn->self_k_rot_swa[il] : attn->self_k_rot[il];
+            auto * v_rot = swa ? attn->self_v_rot_swa[il] : attn->self_v_rot[il];
+            if (k_rot) {
+                k = llama_mul_mat_hadamard(ctx0, k, k_rot);
+            }
+            if (v_rot) {
+                v = llama_mul_mat_hadamard(ctx0, v, v_rot);
+            }
+            ggml_build_forward_expand(gf, kv->cpy_k(ctx0, k, swa ? attn->get_k_idxs_swa() : attn->get_k_idxs(), il));
+            ggml_build_forward_expand(gf, kv->cpy_v(ctx0, v, swa ? attn->get_v_idxs_swa() : attn->get_v_idxs(), il));
+        }
+        res->t_embd = res->t_h_nextn = mix(features, n_layer, model.dspark_norm);
+        cb(res->t_h_nextn, "dspark_f_rnn", -1);
+        ggml_build_forward_expand(gf, res->t_h_nextn);
+        return;
+    }
+
+    GGML_ASSERT(cparams.ctx_other);
+    const auto * target = llama_get_model(cparams.ctx_other);
+    GGML_ASSERT(target->tok_embd && target->tok_norm && target->output);
+
+    const bool has_state = ubatch.embd_state != nullptr;
+    auto inp = std::make_unique<llm_graph_input_inkling2_draft>(n_embd, has_state);
+    ggml_tensor * tokens = inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+    ggml_set_input(tokens);
+    ggml_tensor * f_rnn = has_state ? (inp->h = build_inp_embd_state(inp.get(), n_embd)) : nullptr;
+    // INKSPEC sampled walk (ids_out only; the slot row must hold state + id + K ids + K logits)
+    const int64_t nb_s    = std::max<int64_t>(1, ubatch.n_seqs_unq);
+    const int64_t block_s = n_tokens/nb_s;
+    const int64_t walk_s  = cparams.dspark_walk > 0 ? std::min<int64_t>(block_s - 1, cparams.dspark_walk) : block_s - 1;
+    const int64_t sk      = cparams.dspark_sample_k;
+    const bool sampled = has_state && cparams.dspark_ids_out && sk > 0 && cparams.dspark_noise != nullptr && walk_s > 0 &&
+            block_s <= (int64_t) hparams.dflash_block_size && hparams.dspark_markov_rank + 1 + 2*sk <= n_embd &&
+            sk*nb_s*walk_s <= 64*16*64;
+    ggml_tensor * noise = nullptr;
+    if (sampled) {
+        noise = inp->noise = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, sk, nb_s, walk_s);
+        ggml_set_input(noise);
+        inp->noise_src = cparams.dspark_noise;
+    }
+    res->add_input(std::move(inp));
+
+    // one block per sequence; the anchor is the target's normed token embedding, the other slots the mask embedding
+    const int64_t nb    = std::max<int64_t>(1, ubatch.n_seqs_unq);
+    const int64_t block = n_tokens/nb;
+    GGML_ASSERT(block*nb == n_tokens);
+    auto * ids = ggml_cont_1d(ctx0, ggml_view_2d(ctx0, tokens, 1, nb, block*tokens->nb[0], 0), nb);
+    auto * anchors = ggml_get_rows(ctx0, target->tok_embd, ids);
+    anchors = ggml_mul(ctx0, ggml_rms_norm(ctx0, anchors, target->hparams.f_norm_rms_eps), target->tok_norm);
+    auto * cur = ggml_reshape_3d(ctx0, anchors, n_embd, 1, nb);
+    if (block > 1) {
+        // [T5-IDLE] H3: skip redundant F32->F32 cast on dspark_mask_embd (LLAMA_DSPARK_MASK_GPU=0 restores cast)
+        static const bool skip_noop_cast = [] {
+            const char * e = getenv("LLAMA_DSPARK_MASK_GPU");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        ggml_tensor * mask_f32 = (skip_noop_cast && model.dspark_mask_embd->type == GGML_TYPE_F32)
+            ? model.dspark_mask_embd
+            : ggml_cast(ctx0, model.dspark_mask_embd, GGML_TYPE_F32);
+        auto * masks = ggml_repeat_4d(ctx0, mask_f32, n_embd, block - 1, nb, 1);
+        cur = ggml_concat(ctx0, cur, masks, 1);
+    }
+    cur = ggml_reshape_2d(ctx0, cur, n_embd, n_tokens);
+    attn->self_attn_mask_swa.block_uniform = true;
+    for (int il = 0; il < n_layer; ++il) {
+        const auto & l = model.layers[il];
+        const int64_t hd = hparams.n_embd_head_k(il);
+        auto * residual = cur;
+        cur = build_norm(cur, l.attn_norm, nullptr, LLM_NORM_RMS, il);
+        auto * q_mm = build_lora_mm(l.wq, cur);
+        auto * k_mm = build_lora_mm(l.wk, cur);
+        auto * v_mm = build_lora_mm(l.wv, cur);
+        if (fast_graph && (n_tokens == 1 || (n_tokens >= 5 && n_tokens <= 8))) {
+            // Keep wq, wk, wv adjacent after attn_norm so INKGLUE NORMQ/MMGV fuses all three with one Q8_1 quantize.
+            ggml_build_forward_expand(gf, q_mm);
+            ggml_build_forward_expand(gf, k_mm);
+            ggml_build_forward_expand(gf, v_mm);
+        }
+        auto * q = ggml_reshape_3d(ctx0, q_mm, hd, hparams.n_head(il),    n_tokens);
+        auto * k = ggml_reshape_3d(ctx0, k_mm, hd, hparams.n_head_kv(il), n_tokens);
+        auto * v = ggml_reshape_3d(ctx0, v_mm, hd, hparams.n_head_kv(il), n_tokens);
+        q = build_rope(build_norm(q, l.attn_q_norm, nullptr, LLM_NORM_RMS, il), positions, il);
+        k = build_rope(build_norm(k, l.attn_k_norm, nullptr, LLM_NORM_RMS, il), positions, il);
+        cur = build_attn(attn, l.wo, nullptr, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(hd), il);
+        residual = ggml_add(ctx0, residual, cur);
+        cur = build_norm(residual, l.ffn_norm, nullptr, LLM_NORM_RMS, il);
+        cur = build_ffn(cur, l.ffn_up, nullptr, nullptr, l.ffn_gate, nullptr, nullptr,
+                l.ffn_down, nullptr, nullptr, nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+        cur = ggml_add(ctx0, residual, cur);
+        cb(cur, "dspark_layer", il);
+    }
+    cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+    res->t_embd = cur;
+
+    // the driver reads slots 1..n_max only (llama_set_dspark_walk); later slots carry the backbone logits, unused
+    const int64_t walk = cparams.dspark_walk > 0 ? std::min<int64_t>(block - 1, cparams.dspark_walk) : block - 1;
+    // ids_out: a walked slot carries its argmax id (as float, exact below 2^24) in state element `rank`, and the graph
+    // returns no logits, so the driver skips the [n_vocab, block] copy and the host argmax
+    const bool ids_out = cparams.dspark_ids_out && rank + 1 <= n_embd;
+
+    if (!has_state || block > (int64_t) hparams.dflash_block_size) {
+        // backbone logits only (warmup, graph reserve)
+        auto * base = build_lora_mm(target->output, cur, target->output_s);
+        ggml_prec_set_acc(base, GGML_PREC_F32);
+        res->t_h_nextn = cur;
+        res->t_logits = ggml_cont(ctx0, ggml_view_2d(ctx0, base, hparams.n_vocab_unpadded, n_tokens, base->nb[1], 0));
+        ggml_build_forward_expand(gf, res->t_logits);
+        return;
+    }
+
+    // Slice cur to ONLY the `walk` walked columns (cols 1..walk) when ids_out is on: skips scoring unused anchor
+    // (col 0) and tail (cols walk+1..block-1) through the 490 MB target LM head.
+    const bool slice_walk = fast_graph && ids_out && walk > 0 && walk < block;
+    ggml_tensor * cur_base = cur;
+    int64_t base_cols_per_seq = block;
+    if (slice_walk) {
+        if (nb == 1) {
+            cur_base = ggml_view_2d(ctx0, cur, n_embd, walk, cur->nb[1], cur->nb[1]);
+        } else {
+            ggml_tensor * cur3 = ggml_reshape_3d(ctx0, cur, n_embd, block, nb);
+            cur_base = ggml_reshape_2d(ctx0,
+                    ggml_cont(ctx0, ggml_view_3d(ctx0, cur3, n_embd, walk, nb, cur3->nb[1], cur3->nb[2], cur3->nb[1])),
+                    n_embd, walk * nb);
+        }
+        base_cols_per_seq = walk;
+    }
+
+    // DSpark Draft-Vocabulary Shortlist (when --spec-draft-vocab-map is active on ctx_dft):
+    // Scores ONLY the `n_sel` shortlisted rows of BOTH target->output (base) AND dspark_head_fold (markov bias),
+    // with zero duplicate weight copies for quantized target heads + full adaptive hot-slot support.
+    // Strictly gated to CUDA buffers (never CPU drafter -ngld 0, which would allocate a huge MUL_MAT_ID workspace)
+    // and bounded to nb <= 8 && cur_base->ne[1] <= 8 (avoids any 201K-expert host-sync path at --parallel > 8).
+    auto tensor_on_cuda = [](const ggml_tensor * t) -> bool {
+        if (!t || !t->buffer || !ggml_is_contiguous(t)) {
+            return false;
+        }
+        auto * buft = ggml_backend_buffer_get_type(t->buffer);
+        auto * dev  = ggml_backend_buft_get_device(buft);
+        if (!dev || buft != ggml_backend_dev_buffer_type(dev)) {
+            return false;
+        }
+        auto * reg = ggml_backend_dev_backend_reg(dev);
+        return reg != nullptr && std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
+    };
+    const bool has_compact = draft_vocab_compact != nullptr && draft_vocab_compact_src == target->output &&
+            tensor_on_cuda(draft_vocab_compact);
+    const bool target_head_direct = !has_compact && tensor_on_cuda(target->output) &&
+            ggml_is_quantized(target->output->type) &&
+            ggml_ai4_rate(target->output->type) == 0 && ggml_ait_rate(target->output->type) == 0 &&
+            ggml_exl3_bits(target->output->type) == 0 &&
+            !(hadamard_rotations && hadamard_rotations->count(target->output));
+    const bool use_shortlist = use_shortlist_env && ids_out && use_fold_env &&
+            nb <= 8 && cur_base->ne[1] >= 1 && cur_base->ne[1] <= 8 && ggml_is_contiguous(cur_base) &&
+            tensor_on_cuda(model.dspark_head_fold) && model.dspark_head_fold_b != nullptr &&
+            draft_vocab_ids != nullptr && draft_vocab_ids->type == GGML_TYPE_I32 &&
+            draft_vocab_ids->ne[0] > 0 && draft_vocab_ids->ne[0] < (int64_t) hparams.n_vocab_unpadded &&
+            draft_vocab_ids->ne[1] == 1 && draft_vocab_ids->ne[2] == 1 && draft_vocab_ids->ne[3] == 1 &&
+            ggml_is_contiguous(draft_vocab_ids) &&
+            (!noise || draft_vocab_ids->ne[0] >= sk) &&
+            (!target->output_s || ggml_nelements(target->output_s) == 1) &&
+            (!loras || loras->empty()) &&
+            (has_compact || target_head_direct);
+
+    ggml_tensor * base = nullptr;
+    ggml_tensor * fold_bias_sl = nullptr;
+    ggml_tensor * ids_2d = nullptr;
+    if (use_shortlist) {
+        const int64_t n_sel   = draft_vocab_ids->ne[0];
+        const int64_t n_out_b = cur_base->ne[1];
+        if (has_compact) {
+            base = build_draft_vocab_compact(target->output, target->output_s, cur_base);
+        } else {
+            ggml_tensor * rows = ggml_reshape_3d(ctx0, target->output, target->output->ne[0], 1, target->output->ne[1]);
+            if (n_out_b >= 1 && n_out_b <= 8 && ggml_is_contiguous(cur_base)) {
+                ggml_tensor * ids_b = ggml_view_2d(ctx0, draft_vocab_ids, n_sel, 1, draft_vocab_ids->nb[1], 0);
+                if (n_out_b > 1) {
+                    ids_b->ne[1] = n_out_b; // broadcast id list across all walked columns
+                    ids_b->nb[1] = 0;
+                }
+                ggml_tensor * x3 = ggml_reshape_3d(ctx0, cur_base, cur_base->ne[0], 1, n_out_b);
+                base = ggml_reshape_2d(ctx0, ggml_mul_mat_id(ctx0, rows, x3, ids_b), n_sel, n_out_b);
+            } else {
+                for (int64_t c = 0; c < n_out_b; ++c) {
+                    ggml_tensor * h_c = ggml_view_2d(ctx0, cur_base, cur_base->ne[0], 1, cur_base->nb[1], c * cur_base->nb[1]);
+                    ggml_tensor * l_c = ggml_reshape_2d(ctx0, ggml_mul_mat_id(ctx0, rows, h_c, draft_vocab_ids), n_sel, 1);
+                    base = base ? ggml_concat(ctx0, base, l_c, 1) : l_c;
+                }
+            }
+            if (target->output_s) {
+                base = ggml_mul(ctx0, base, target->output_s);
+            }
+        }
+        ggml_prec_set_acc(base, GGML_PREC_F32);
+        // Gather fold_bias ONCE before the Markov walk loop (indexed by shortlist position 0..n_sel-1)
+        fold_bias_sl = ggml_reshape_1d(ctx0,
+                ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, model.dspark_head_fold_b, 1, model.dspark_head_fold_b->ne[0]), draft_vocab_ids),
+                n_sel);
+        ids_2d = ggml_reshape_2d(ctx0, draft_vocab_ids, 1, n_sel);
+    } else {
+        base = build_lora_mm(target->output, cur_base, target->output_s);
+        ggml_prec_set_acc(base, GGML_PREC_F32);
+    }
+
+    auto * state  = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, rank, nb), 0.0f);
+    auto * states = ggml_pad(ctx0, state, n_embd - rank, 0, 0, 0);
+    auto * logits = ids_out ? nullptr : ggml_cont(ctx0, ggml_view_2d(ctx0, base, base->ne[0], nb, block*base->nb[1], 0));
+    const auto column = [&](ggml_tensor * t, int64_t stride_cols, int64_t i) {
+        if (nb == 1 && fast_graph) {
+            // Single-sequence decode: column i is already contiguous -> skip redundant cpy_scalar!
+            return ggml_view_2d(ctx0, t, t->ne[0], 1, t->nb[1], i * t->nb[1]);
+        }
+        return ggml_cont(ctx0, ggml_view_2d(ctx0, t, t->ne[0], nb, stride_cols * t->nb[1], i * t->nb[1]));
+    };
+    auto * context  = column(f_rnn, block, 0);
+    auto * prev = ids;
+    for (int64_t i = 1; i < block; ++i) {
+        if (i > walk) {
+            states = ggml_concat(ctx0, states, ggml_pad(ctx0, state, n_embd - rank, 0, 0, 0), 1);
+            if (!ids_out) {
+                logits = ggml_concat(ctx0, logits, column(base, block, i), 1);
+            }
+            continue;
+        }
+        ggml_tensor * base_i = column(base, base_cols_per_seq, slice_walk ? (i - 1) : i);
+        ggml_tensor * hid_i  = column(cur, block, i);
+        auto * col = build_inkling2_head(*this, model, *target, prev, state, hid_i, base_i, context,
+                use_shortlist ? draft_vocab_ids : nullptr, fold_bias_sl, fast_graph);
+        if (noise) {
+            // sampled slot: Gumbel-max over the top K logits = one exact draw from softmax(logit/T) over those K
+            ggml_tensor * lv = use_shortlist
+                ? col
+                : ggml_cont(ctx0, ggml_view_2d(ctx0, col, hparams.n_vocab_unpadded, nb, col->nb[1], 0));
+            auto * cand_local = ggml_cont(ctx0, ggml_top_k(ctx0, lv, sk));                                              // I32 [K, nb]
+            auto * vals = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, lv, 1, lv->ne[0], nb), cand_local), sk, nb);
+            ggml_tensor * cand = use_shortlist
+                ? ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ids_2d, ggml_reshape_1d(ctx0, cand_local, sk * nb)), sk, nb)
+                : cand_local;
+            auto * g    = ggml_view_2d(ctx0, noise, sk, nb, noise->nb[1], (i - 1)*noise->nb[2]);
+            auto * pick = ggml_argmax(ctx0, ggml_add(ctx0, ggml_scale(ctx0, vals, 1.0f/cparams.dspark_sample_t), g)); // [nb]
+            prev = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, cand, 1, sk, nb), ggml_reshape_2d(ctx0, pick, 1, nb)), nb);
+            if (fast_graph) {
+                // Keep head -> softcap -> top_k -> remap -> gumbel-max contiguous for dspark-head.cu fusion.
+                ggml_build_forward_expand(gf, cand);
+                ggml_build_forward_expand(gf, vals);
+                ggml_build_forward_expand(gf, prev);
+            }
+            auto * row = ggml_concat(ctx0, state, ggml_reshape_2d(ctx0, ggml_cast(ctx0, prev, GGML_TYPE_F32), 1, nb), 0);
+            row = ggml_concat(ctx0, row, ggml_cast(ctx0, cand, GGML_TYPE_F32), 0);
+            row = ggml_concat(ctx0, row, vals, 0);
+            states = ggml_concat(ctx0, states, ggml_pad(ctx0, row, n_embd - rank - 1 - 2*sk, 0, 0, 0), 1);
+            continue;
+        }
+        // first maximum of the slot (the CUDA and CPU argmax both keep the lowest index on ties, like the host argmax)
+        if (use_shortlist) {
+            auto * argmax_sl = ggml_argmax(ctx0, col);
+            prev = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ids_2d, argmax_sl), nb);
+        } else {
+            prev = ggml_argmax(ctx0, ggml_cont(ctx0, ggml_view_2d(ctx0, col, hparams.n_vocab_unpadded, nb, col->nb[1], 0)));
+        }
+        if (fast_graph && ids_out) {
+            ggml_build_forward_expand(gf, prev);
+        }
+        if (ids_out) {
+            auto * id = ggml_reshape_2d(ctx0, ggml_cast(ctx0, prev, GGML_TYPE_F32), 1, nb);
+            states = ggml_concat(ctx0, states, ggml_pad(ctx0, ggml_concat(ctx0, state, id, 0), n_embd - rank - 1, 0, 0, 0), 1);
+        } else {
+            states = ggml_concat(ctx0, states, ggml_pad(ctx0, state, n_embd - rank, 0, 0, 0), 1);
+            logits = ggml_concat(ctx0, logits, col, 1);
+        }
+    }
+    const auto block_order = [&](ggml_tensor * t) {
+        t = ggml_reshape_3d(ctx0, t, t->ne[0], nb, block);
+        return ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, t, 0, 2, 1, 3)), t->ne[0], n_tokens);
+    };
+    res->t_h_nextn = block_order(states);
+    cb(res->t_h_nextn, "dspark_chain_state", -1);
+    ggml_build_forward_expand(gf, res->t_h_nextn);
+    if (ids_out) {
+        res->t_logits = nullptr;
+        return;
+    }
+    logits = block_order(logits);
+    res->t_logits = ggml_cont(ctx0, ggml_view_2d(ctx0, logits, hparams.n_vocab_unpadded, n_tokens, logits->nb[1], 0));
+}
+
 std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const llm_graph_params & params) const {
     switch (params.gtype) {
         case LLM_GRAPH_TYPE_ENCODER:
             return std::make_unique<graph<true>>(params);
         case LLM_GRAPH_TYPE_DEFAULT:
         case LLM_GRAPH_TYPE_DECODER:
+            if (hparams.dspark_markov_rank > 0) {
+                return std::make_unique<graph_inkling2>(params);
+            }
             if (hparams.n_lora_kv > 0) {
                 return std::make_unique<graph_mistral_large4>(params);
             }

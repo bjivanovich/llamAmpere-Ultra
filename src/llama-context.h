@@ -23,6 +23,7 @@
 struct llama_model;
 class llama_batch_allocr;
 class llama_moe_cache;
+class llama_ink_stream;
 class llama_b1;
 class llama_ple_prefetch;
 struct llama_ple_hinter;
@@ -183,6 +184,9 @@ struct llama_context {
     bool set_ctx_state_src(llama_context * ctx_src);
     bool supports_state_row() const;
     void set_nextn_layer_offset(int32_t offset);
+    void set_dspark_walk(int32_t n);
+    void set_dspark_ids_out(bool on);
+    void set_dspark_sample(int32_t k, float temp, const float * noise, size_t n);
     void set_mtp_chain(bool value);
     void set_mtp_chain_sampling(int32_t top_k, float temp, float top_p, float min_p, const float * u, int32_t n_u); // [#69]
     void set_causal_attn(bool value);
@@ -490,6 +494,8 @@ private:
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
 
     llama_memory_ptr memory;
+
+    bool inkkv_dual_reserve_busy = false; // graph_reserve: INKKV v2 one- + several-sequence reserve in progress
     llama_moe_cache_ptr moe_cache;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
@@ -550,6 +556,7 @@ private:
     draft_vocab_info draft_vocab;
 
     // [#69] sampled MTP chain inputs: the packed sampling params, then one uniform per chain step
+    std::vector<float> dspark_noise; // INKSPEC: fixed capacity, so the graph input pointer stays valid
     std::vector<float> mtp_chain_samp;
     bool mtp_chain_qwen4exp_reserve = false;
 
@@ -657,9 +664,36 @@ private:
     bool sched_op_offload = false;
     bool prompt_buffers_resize(uint32_t n_tokens, const llama_batch_ext * batch,
             enum llama_decode_phase phase = LLAMA_DECODE_PHASE_UNKNOWN);
+
+    // fork (INKSTREAM): prompt expert streamer (see llama-ink-stream.h). take: suspend the MoE cache and arm the
+    // streamer for a prompt call; release: disarm, shrink the prompt scratch and refill the cache (before decode).
+    std::unique_ptr<llama_ink_stream> ink_stream;
+    bool     ink_stream_take();
+    bool     ink_stream_release(const char * why);
+    uint64_t ink_stream_tokens = 0;  // prompt tokens streamed since the last take
+    int64_t  ink_stream_t0_us  = 0;
+    uint32_t ink_stream_rows_max = 0; // largest ubatch run while armed
+    int      ink_stream_fails = 0;    // arm failures in a row; at 2 the streamer stops trying
+    bool     ink_rows_cap = false;    // Inkling with host experts: prompt rows stay at 512 unless the streamer is armed
+    // fork (CACHELOAN): after a streamed prompt, decode keeps a small reserve and the MoE cache takes the rest of the card
+    bool     ink_loan       = false;  // LLAMA_INK_CACHE_LOAN=0 = off
+    bool     ink_loan_grown = false;  // the cache holds the loan (sized from free VRAM at the small reserve)
+    uint32_t ink_loan_rows  = 32;     // reserve while grown (LLAMA_INK_DECODE_ROWS); short prompts run in chunks of it
+    size_t   ink_loan_boot  = 0;      // cache bytes at boot
+    double   ink_loan_chunk_ms  = 0;  // measured: one chunk of a short prompt at the small reserve
+    double   ink_loan_pass_ms   = 0;  // measured: one streamed prompt ubatch
+    double   ink_loan_take_ms   = 0;  // measured: lend the cache and arm the streamer
+    double   ink_loan_refill_ms = 0;  // measured: refill (resize, upload, reserve)
+    int64_t  ink_loan_chunk_t0  = 0;
+    uint32_t ink_loan_chunk_n   = 0;
+    uint32_t ink_loan_cross(uint32_t ink_min) const;
+    void     ink_loan_shrink(const char * why);
     bool dynamic_ubatch = false;
     uint32_t dynamic_ubatch_rows = 0;
     int64_t dynamic_ubatch_pp_check_us = 0;
+    // per-backend compute buffer bytes and rows of the last prompt-sized reserve (LLAMA_UB_LADDER_HOLD)
+    std::vector<size_t> dynamic_ubatch_pp_bytes;
+    uint32_t dynamic_ubatch_pp_rows = 0;
     int64_t dynamic_ubatch_decode_check_us = 0;
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()

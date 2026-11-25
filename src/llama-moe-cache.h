@@ -40,9 +40,23 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
+    // fork (INKSTREAM): free the device banks for a prompt that streams its experts (returns the bytes freed); the slot
+    // maps and the LRU stay, and no graph may use the cache until resume(). resume() allocates the banks again and
+    // uploads the experts the slots held (same experts in the same slots). false: no VRAM, still suspended.
+    size_t suspend();
+    bool   resume();
+    bool   suspended() const;
+    // fork (CACHELOAN): while suspended, rebuild the banks for `size` bytes (keeps the hottest experts; resume()
+    // uploads them). false: not possible here (several devices, CPU share, trace), nothing changed. size(): bank bytes.
+    bool   resize(size_t size);
+    size_t size() const;
+
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;
 };
 
 using llama_moe_cache_ptr = std::unique_ptr<llama_moe_cache>;
+
+// fork (INKSMALL2): host expert bytes the MoE cache could hold (looped layers once); 0 = nothing to cache
+size_t llama_moe_cache_host_expert_bytes(const llama_model & model);

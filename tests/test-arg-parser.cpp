@@ -488,12 +488,19 @@ static void test(void) {
         assert(!parse_card({"24dense", "--preset", "10dense"}, invalid));
         common_params tiny;
         assert(parse_card({"--preset", "8dense"}, tiny));
-        assert(tiny.n_ctx == 204800 && tiny.n_ubatch == 256);
+        assert(tiny.n_ctx == 204800 && tiny.n_ubatch == 512);
         assert(tiny.cache_type_k == GGML_TYPE_F16 && tiny.cache_type_v == GGML_TYPE_F16);
         assert(tiny.sj_kvarn_bits_k == 3 && tiny.sj_kvarn_bits_v == 3);
         assert(tiny.sj_kvarn_body_type == GGML_TYPE_I16);
         assert(tiny.speculative.draft.n_max == 3 && tiny.speculative.draft.n_ubatch == 8);
         assert(tiny.speculative.n_rs_seq_override == 3);
+        // 8dense keeps the RAM + disk prompt cache defaults and turns warm-prefill on; the kill switches still win
+        assert(tiny.warm_prefill && tiny.cache_disk && tiny.cache_ram_mib == COMMON_CACHE_RAM_AUTO && !tiny.cache_ram_explicit);
+        common_params tiny_off;
+        assert(parse_card({"--preset", "8dense", "--no-warm-prefill", "--cache-ram", "0", "--no-cache-disk"}, tiny_off));
+        assert(!tiny_off.warm_prefill && !tiny_off.cache_disk && tiny_off.cache_ram_mib == 0);
+        common_params tiny_off_first;
+        assert(parse_card({"--no-warm-prefill", "8dense"}, tiny_off_first) && !tiny_off_first.warm_prefill);
 #ifndef _WIN32
         const char * old_ctx = std::getenv("LLAMA_ARG_CTX_SIZE");
         const bool had_ctx = old_ctx != nullptr;
@@ -536,7 +543,7 @@ static void test(void) {
             common_params medium_env;
             assert(parse_card({"12dense", headless ? "headless" : "headed"}, medium_env));
             common_card_preset_apply_env(medium_env);
-            assert((std::getenv("GGML_CUDA_DISABLE_GRAPHS") == nullptr) == headless);
+            assert(std::getenv("GGML_CUDA_DISABLE_GRAPHS") == nullptr);
             assert(std::string(std::getenv("GGML_CUDA_GRAPH_MAX_ROWS")) == "16");
             for (const auto & key : env_keys) {
                 unsetenv(key.c_str());
@@ -608,7 +615,7 @@ static void test(void) {
         assert(std::string(std::getenv("LLAMA_LSA_MAP")) == (tiny_dir / "lsa-qwen38-27b-d2048.gguf").string());
         assert(std::string(std::getenv("LLAMA_LSA_MEAN_CHUNKS")) == "1");
         assert(std::string(std::getenv("LLAMA_RESERVE_VERIFY_ROWS")) == "7");
-        assert(std::string(std::getenv("GGML_CUDA_DISABLE_GRAPHS")) == "1");
+        assert(!std::getenv("GGML_CUDA_DISABLE_GRAPHS"));
         assert(std::string(std::getenv("GGML_ALLOC_GROW_PCT")) == "1");
         for (const auto & key : env_keys) {
             unsetenv(key.c_str());

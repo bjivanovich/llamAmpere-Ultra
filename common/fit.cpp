@@ -628,6 +628,35 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         }
     }
 
+    // [T5-IDLE] H1: account for target's layer_inp_dev buffer (n_extract * n_embd_tgt * n_batch_tgt * 4 B, ~144 MiB at -b 4096)
+    // when fitting a DFlash/DSpark drafter alongside its target model so 8/10/12 GB cards budget it before --fit finishes.
+    // Stored in mb.compute (not mb.context) because it scales with n_batch, not n_ctx (see common_fit_extra_memory_at).
+    if (ctx_parent != nullptr && nd > 0) {
+        const char * dev_inject_e = std::getenv("LLAMA_DSPARK_DEV_INJECT");
+        const bool   dev_inject   = dev_inject_e == nullptr || std::atoi(dev_inject_e) != 0;
+        const uint32_t n_extract  = llama_model_target_layer_ids_n(model.get());
+        if (dev_inject && n_extract > 0) {
+            const llama_model * model_parent = llama_get_model(ctx_parent);
+            const size_t layer_inp_bytes =
+                (size_t) n_extract * (size_t) llama_model_n_embd(model_parent) * (size_t) llama_n_batch(ctx_parent) * sizeof(float);
+            // Output device of the parent (where layer_inp_dev is allocated); fall back to draft's primary GPU device 0.
+            size_t target_idx = 0;
+            const uint32_t n_parent_devs = (uint32_t) llama_model_n_devices(model_parent);
+            if (n_parent_devs > 0) {
+                ggml_backend_dev_t parent_last = llama_model_get_device(model_parent, n_parent_devs - 1);
+                for (size_t i = 0; i < nd; ++i) {
+                    if (llama_model_get_device(model.get(), i) == parent_last) {
+                        target_idx = i;
+                        break;
+                    }
+                }
+            }
+            if (ggml_backend_dev_type(llama_model_get_device(model.get(), target_idx)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                ret[target_idx].mb.compute += layer_inp_bytes;
+            }
+        }
+    }
+
     {
         ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
         if (cpu_dev == nullptr) {
@@ -943,8 +972,23 @@ static void common_params_fit_impl(
                         measured[i].mb.compute = data[i].compute;
                     }
                 } else {
-                    measured = common_get_device_memory_data_impl(
-                        extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
+                    try {
+                        measured = common_get_device_memory_data_impl(
+                            extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
+                    } catch (const std::runtime_error &) {
+                        // fork: a drafter that borrows the target's embedding/head (DFlash/DSpark without tok_embd)
+                        // needs a parent context to be created; measure it next to a no_alloc parent instead
+                        devs_extra.clear();
+                        const auto data = common_get_device_memory_data_with_parent(
+                            extra->paths_model, extra->mparams, extra->cparams, paths_model, mparams, cparams,
+                            devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
+                        measured.resize(data.size());
+                        for (size_t i = 0; i < data.size(); ++i) {
+                            measured[i].mb.model   = data[i].model;
+                            measured[i].mb.context = data[i].context;
+                            measured[i].mb.compute = data[i].compute;
+                        }
+                    }
                 }
             } catch (const std::runtime_error & e) {
                 // the extra model is optional, fit the main model alone rather than giving up
@@ -1055,10 +1099,16 @@ static void common_params_fit_impl(
             preset_free.push_back(memory.free);
             preset_lines.push_back(size_t(memory.total) - std::min(size_t(memory.total), margin));
             preset_targets.push_back(common_fit_preset_target(memory.total, memory.free, margin));
+            const bool margin_used_up = preset_targets.back() == 0 && margin > 0;
+            // fork (INKSMALL2): a preset whose expert cache is sized from what the fit leaves free (*ink) keeps at
+            // least this much above weights + KV + compute, so a busy desktop lowers ctx before it starves the cache
+            if (const char * mf = std::getenv("LLAMA_FIT_PRESET_MIN_FREE_MIB")) {
+                preset_targets.back() = std::max(preset_targets.back(), size_t(std::max(0, atoi(mf))) * MiB);
+            }
             LOG_INF("preset line %zu MiB = total %zu - margin %zu on %s; free target %zu MiB\n",
                 preset_lines.back()/MiB, size_t(memory.total)/MiB, margin/MiB,
                 ggml_backend_dev_name(devs[id]), preset_targets.back()/MiB);
-            if (preset_targets.back() == 0 && margin > 0) {
+            if (margin_used_up) {
                 LOG_WRN("%s: other programs already use %zu MiB of %s, at or over the preset margin of %zu MiB: "
                     "the fit keeps no spare memory and the server may run out of memory while writing; "
                     "close them or pass a smaller --ctx-size\n", __func__,
@@ -1285,8 +1335,9 @@ static void common_params_fit_impl(
                                 {int64_t(dmds_min_ctx[id].mb.total()), margins[id]});
                             if (overage > 0) {
                                 throw common_params_fit_exception("preset line " + std::to_string(preset_lines[id]/MiB) +
-                                    " MiB exceeded by " + std::to_string((overage + MiB - 1)/MiB) +
-                                    " MiB even at minimum context; lower -ub or change model/placement");
+                                    " MiB (or the LLAMA_FIT_PRESET_MIN_FREE_MIB expert-cache floor) exceeded by " +
+                                    std::to_string((overage + MiB - 1)/MiB) +
+                                    " MiB even at minimum context; close other GPU programs, lower -ub or change model/placement");
                             }
                         }
                     }

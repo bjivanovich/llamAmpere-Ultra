@@ -32,6 +32,7 @@
 #include "llama-draft-vocab-compact.h"
 #include "llama-mtp-chain-sample.h"
 #include "llama-moe-cache.h"
+#include "llama-ink-stream.h"
 #include "llama-b1.h"
 #include "llama-ple-prefetch.h"
 #include "llama-ext.h"
@@ -544,9 +545,16 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     // draft-only vocabulary shortlist: parsed once, kept as a persistent I32 map on the head's device
     {
         const char * path = params.draft_vocab_map;
-        // fork: the legacy environment override also replaces the resolved automatic shortlist.
-        if ((path == nullptr || path[0] == '\0' || std::strcmp(path, "auto") == 0 || std::strcmp(path, "auto:rm24h") == 0) && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        const bool is_dspark_ctx = model.arch == LLM_ARCH_DFLASH && model.hparams.dspark_markov_rank > 0;
+        // fork: legacy LLAMA_SPEC_DRAFT_VOCAB applies only to MTP contexts (never silently activates on DSpark);
+        // DSpark uses explicit --spec-draft-vocab-map <file> or dedicated LLAMA_DSPARK_VOCAB_MAP=<file>.
+        if ((path == nullptr || path[0] == '\0' || std::strcmp(path, "auto") == 0 || std::strcmp(path, "auto:rm24h") == 0) &&
+                cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
             if (const char * env = getenv("LLAMA_SPEC_DRAFT_VOCAB"); env != nullptr && env[0] != '\0') {
+                path = env;
+            }
+        } else if (is_dspark_ctx && (path == nullptr || path[0] == '\0')) {
+            if (const char * env = getenv("LLAMA_DSPARK_VOCAB_MAP"); env != nullptr && env[0] != '\0') {
                 path = env;
             }
         }
@@ -848,7 +856,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
 
     cparams.op_offload     = params.op_offload;
     cparams.kv_unified     = params.kv_unified;
-    cparams.moe_cache_size      = params.moe_cache_size;
+    cparams.moe_cache_auto      = params.moe_cache_size == 0;
+    cparams.moe_cache_size      = params.moe_cache_size == SIZE_MAX ? 0 : params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 
     // resolved after flash attention, see resolve_fused_ops()
@@ -1459,6 +1468,62 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
 
         LLAMA_LOG_DEBUG("%s: backend_ptrs.size() = %zu\n", __func__, backend_ptrs.size());
 
+        // fork (INKSMALL2): auto-size the MoE expert cache when the experts live in host memory (-cmoe / -ot ...=CPU) and
+        // --moe-cache-mib was not given. Without a cache, Inkling 2 Mini on an 8-12 GB card decodes ~10 tok/s instead of
+        // 48-99. Size = free device memory after the weights and KV minus a reserve for the compute buffer and its
+        // fill-time growth: 900 + 256 margin + 2 KiB per ctx cell + 1.9 MiB per ubatch row above 512, plus
+        // LLAMA_MOE_CACHE_AUTO_RESERVE_MIB (common sets 1400 when a draft model is loaded). Calibrated on Inkling 2 Mini
+        // S34d, SJ-KVaRN 4/4, --no-op-offload, ub 512, RTX 3090 capped at 7,168/9,216/11,264 MiB (INKSMALL2).
+        // One GPU only; the main context only. Kill switch: LLAMA_MOE_CACHE_AUTO=0 (cache stays off, as before).
+        // fork (INKSTREAM): Inkling with host experts boots at 512 rows whatever -ub is (see the streamer below)
+        ink_rows_cap = (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) && !cparams.op_offload &&
+                dynamic_ubatch && cparams.n_ubatch > 512 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+                cparams.causal_attn && !cparams.embeddings && !cparams.training;
+        if (cparams.moe_cache_auto && cparams.moe_cache_size == 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !model.no_alloc() &&
+                model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+            const char * auto_env = getenv("LLAMA_MOE_CACHE_AUTO");
+            const size_t host_bytes = (auto_env && strcmp(auto_env, "0") == 0) ? 0 : llama_moe_cache_host_expert_bytes(model);
+            int n_gpu = 0;
+            ggml_backend_dev_t gpu = nullptr;
+            for (const auto & d : model.devices) {
+                if (ggml_backend_dev_type(d.dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    n_gpu++;
+                    gpu = d.dev;
+                }
+            }
+            if (host_bytes > 0 && n_gpu == 1) {
+                size_t free = 0, total = 0;
+                ggml_backend_dev_memory(gpu, &free, &total);
+                const char * extra_env = getenv("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB");
+                // fork (INKVIS): the server loads an mmproj after this context; its GPU weights + compute stay out of
+                // the cache as well (the server sets LLAMA_MOE_CACHE_AUTO_MMPROJ_MIB from mtmd_get_memory_usage)
+                const char * mmproj_env = getenv("LLAMA_MOE_CACHE_AUTO_MMPROJ_MIB");
+                const double extra   = (extra_env ? std::max(0.0, atof(extra_env)) : 0.0) +
+                                       (mmproj_env ? std::max(0.0, atof(mmproj_env)) : 0.0);
+                // fork (INKSTREAM): with ink_rows_cap the boot scratch stays at 512 rows, but the SWA cache (and the
+                // f32 attention scores of a 512-row prompt ubatch) is sized n_swa + n_ubatch: one score copy per extra
+                // cell (512 rows x n_head x 4 B). Without it 10ink/12ink at -ub 4096 peaked 12-14 MiB over the line.
+                const double swa_extra = ink_rows_cap && model.hparams.n_swa > 0 ?
+                    (double) (cparams.n_ubatch - 512) * 512.0 * model.hparams.n_head() * 4.0 / (1024.0 * 1024.0) : 0.0;
+                const double reserve = 900.0 + 256.0 + (double) cparams.n_ctx * 2.0 / 1024.0 +
+                    std::max(0.0, (double) (ink_rows_cap ? 512u : cparams.n_ubatch) - 512.0) * 1.9 + swa_extra + extra;
+                const double free_mib = (double) free / (1024.0 * 1024.0);
+                const double want_mib = std::min(free_mib - reserve, (double) host_bytes / (1024.0 * 1024.0) + 64.0);
+                if (want_mib >= 256.0) {
+                    cparams.moe_cache_size = (size_t) want_mib * 1024 * 1024;
+                    LLAMA_LOG_WARN("%s: MoE cache auto-size %.0f MiB (free %.0f MiB - reserve %.0f MiB [ctx %u, ub %u, extra %.0f]; "
+                                   "host experts %.0f MiB; --moe-cache-mib N sets it, LLAMA_MOE_CACHE_AUTO=0 turns it off)\n", __func__,
+                                   want_mib, free_mib, reserve, cparams.n_ctx, cparams.n_ubatch, extra,
+                                   (double) host_bytes / (1024.0 * 1024.0));
+                } else {
+                    LLAMA_LOG_WARN("%s: MoE cache auto-size: only %.0f MiB would be left (free %.0f - reserve %.0f), cache stays off\n",
+                                   __func__, want_mib, free_mib, reserve);
+                }
+            } else if (host_bytes > 0) {
+                LLAMA_LOG_WARN("%s: MoE cache auto-size needs exactly one GPU (found %d); pass --moe-cache-mib N\n", __func__, n_gpu);
+            }
+        }
+
         // TODO: move these checks to ggml_backend_sched
         // enabling pipeline parallelism in the scheduler increases memory usage, so it is only done when necessary
         bool pipeline_parallel = model.n_devices() > 1 && model.n_gpu_layers() > model.hparams.n_layer_all &&
@@ -1549,8 +1614,54 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         if (shared_experts && strcmp(shared_experts, "1") == 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !compute_peer) {
             throw std::runtime_error("shared MTP experts require serialized compute on the target device");
         }
+        if (cparams.moe_cache_size > 0 && !cparams.op_offload && !getenv("LLAMA_MOE_CACHE_MAX_BATCH")) {
+            // fork (INKSMALL2): without op offload, prompt ubatches above the cache's batch cap run their experts on the
+            // CPU; 512 (= the small-card ub ceiling) keeps them on the GPU through the cache. Every Inkling 8/10/12 GB row
+            // used 512. With op offload the old default 32 stays. LLAMA_MOE_CACHE_MAX_BATCH=32 restores the old value.
+#ifdef _WIN32
+            _putenv_s("LLAMA_MOE_CACHE_MAX_BATCH", "512");
+#else
+            setenv("LLAMA_MOE_CACHE_MAX_BATCH", "512", 0);
+#endif
+            LLAMA_LOG_INFO("%s: MoE cache batch cap 512 (no op offload; LLAMA_MOE_CACHE_MAX_BATCH=32 = old default)\n", __func__);
+        }
         if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+        }
+        // fork (INKSTREAM): prompt ubatches above 512 rows stream the host experts through two VRAM slots, funded by
+        // lending the MoE cache. Boot (and the fit's dry run) still reserve 512 rows, so the fit and the cache size
+        // are those of -ub 512; the prompt ladder grows the scratch while the cache is lent. LLAMA_INK_STREAM=0 = off.
+        ink_rows_cap = ink_rows_cap && !kv_stream_phase_arena.configured;
+        if (ink_rows_cap) {
+            if (sched_reserve_tokens == 0) {
+                sched_reserve_tokens = 512;
+            }
+            // without the streamer, prompt ubatches stay at 512 rows (the MoE cache batch cap), as with -ub 512
+            if (llama_ink_stream::wanted(model) && !model.no_alloc()) {
+                for (ggml_backend_t backend : backend_ptrs) {
+                    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+                    if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                        ink_stream = std::make_unique<llama_ink_stream>(model, backend);
+                        break;
+                    }
+                }
+                if (ink_stream && !ink_stream->ok()) {
+                    ink_stream.reset();
+                }
+                // fork (CACHELOAN): one GPU cache that can be resized; LLAMA_INK_CACHE_LOAN=0 keeps the boot size
+                const char * loan_env = getenv("LLAMA_INK_CACHE_LOAN");
+                ink_loan = ink_stream && moe_cache && !(loan_env && strcmp(loan_env, "0") == 0);
+                if (ink_loan) {
+                    const char * rows_env = getenv("LLAMA_INK_DECODE_ROWS");
+                    const long v = rows_env && rows_env[0] ? strtol(rows_env, nullptr, 10) : 32;
+                    ink_loan_rows = v >= 1 && v <= 512 ? (uint32_t) v : 32u;
+                    ink_loan_boot = moe_cache->size();
+                    LLAMA_LOG_WARN("%s: [CACHELOAN] on: after a streamed prompt decode reserves %u rows and the MoE cache grows "
+                            "from %.0f MiB into the rest (LLAMA_INK_CACHE_LOAN=0 = off)\n", __func__, ink_loan_rows, ink_loan_boot/1048576.0);
+                }
+                LLAMA_LOG_WARN("%s: [INKSTREAM] prompt expert streamer %s (boot scratch %u rows, prompt ceiling %u)\n", __func__,
+                        ink_stream ? "on" : "unavailable", sched_reserve_tokens, cparams.n_ubatch);
+            }
         }
 
         sched_reserve();
@@ -1684,6 +1795,10 @@ void llama_context::ple_hint_add(const llama_token * window, int32_t n_window) {
 }
 
 llama_context::~llama_context() {
+    if (ink_stream) {
+        ink_stream->disarm(); // its copy stream and events go before the backends
+        ink_stream.reset();
+    }
     if (d1) {
         LLAMA_LOG_INFO("%s\n", d1->summary().c_str()); // [D1] exit counters (gate 8.0(d))
     }
@@ -1815,12 +1930,20 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot) {
                     path, (long long) map.n_vocab, (long long) n_vocab));
     }
 
-    // the map lives next to the head it indexes
+    // the map lives next to the head it indexes (DSpark borrows the target model's output head via ctx_other)
     const ggml_tensor * head = model.output;
+    const llama_model * head_model = &model;
     if (model.hparams.n_layer_nextn > 0 && model.hparams.n_layer() < model.layers.size()) {
         const auto & nextn = model.layers[model.hparams.n_layer()].nextn;
         if (nextn.shared_head_head) {
             head = nextn.shared_head_head;
+        }
+    }
+    if (head == nullptr && model.arch == LLM_ARCH_DFLASH && cparams.ctx_other != nullptr) {
+        const llama_model * model_other = llama_get_model(cparams.ctx_other);
+        if (model_other != nullptr) {
+            head = model_other->output;
+            head_model = model_other;
         }
     }
     if (head == nullptr || head->buffer == nullptr) {
@@ -1845,7 +1968,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot) {
         const bool is_exl3 = ggml_exl3_bits(head->type) != 0;
         const bool is_ai   = ggml_ai4_rate(head->type) != 0 || ggml_ait_rate(head->type) != 0; // AI+ tiles too
         const bool full_head = llama_draft_vocab_full_head(head);
-        const bool want = !model.no_alloc() && !model.hadamard_rotations.count(head) &&
+        const bool want = !head_model->no_alloc() && !head_model->hadamard_rotations.count(head) &&
                 !full_head && n_sel < head->ne[1] && (force == 1 || (force != 0 && (is_exl3 || is_ai)));
         if (full_head) {
             LLAMA_LOG_WARN("%s: draft shortlist uses existing %s head (%s), no compact weight copy\n",
@@ -2446,6 +2569,18 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
     const uint32_t n_tokens = std::min(cparams.n_ctx, reserve_tokens);
 
     const size_t max_nodes = this->graph_max_nodes(n_tokens);
+    // fork: LLAMA_UB_LADDER_HOLD sizes a return to the prompt ceiling from the last prompt-sized reserve
+    // (more than 64 rows; the writing scratch is 16), per backend.
+    const auto note_prompt_reserve = [&]() {
+        if (!dynamic_ubatch || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || n_tokens <= 64 || !sched) {
+            return;
+        }
+        dynamic_ubatch_pp_bytes.assign(backend_ptrs.size(), 0);
+        for (size_t bi = 0; bi < backend_ptrs.size(); ++bi) {
+            dynamic_ubatch_pp_bytes[bi] = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[bi]);
+        }
+        dynamic_ubatch_pp_rows = n_tokens;
+    };
 
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
@@ -2756,6 +2891,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
         const int64_t t_end_us = ggml_time_us();
         LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n", __func__, (t_end_us - t_start_us) / 1000.0,
                        ggml_backend_sched_get_n_copies(sched.get()));
+        note_prompt_reserve();
         return;
     }
 
@@ -2881,7 +3017,10 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
         const char * reason = cparams.training ? "training" : cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT ? "non-default context" :
             R == 0 ? "zero output capacity" : R < n_seqs ? "rows below n_seqs" :
             R >= n_tokens ? "covered by pp reserve" : R > llama_lsa_cfg().max_rows ? "rows exceed LSA max_rows" : nullptr;
-        if (reason) {
+        if (reason && !cparams.training && cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
+            // the MTP drafter context takes this path on every reserve: expected, so debug only
+            LLAMA_LOG_DEBUG("%s: verify reserve skipped: %s (LLAMA_RESERVE_VERIFY_ROWS)\n", __func__, reason);
+        } else if (reason) {
             LLAMA_LOG_WARN("%s: verify reserve skipped: %s (LLAMA_RESERVE_VERIFY_ROWS)\n", __func__, reason);
         } else {
             std::vector<size_t> sizes(model.no_alloc() ? backend_ptrs.size() : 0);
@@ -2953,6 +3092,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
 
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n", __func__, (t_end_us - t_start_us) / 1000.0,
                    ggml_backend_sched_get_n_copies(sched.get()));
+    note_prompt_reserve();
 }
 
 void llama_context::synchronize() {
@@ -3122,6 +3262,14 @@ static enum ggml_type llama_memory_get_kv_type(const llama_memory_i * mem, bool 
 static llama_kv_cache * llama_sj_kvarn_cache(llama_memory_i * memory) {
     if (auto * kv = dynamic_cast<llama_kv_cache *>(memory)) { return kv; }
     if (auto * hy = dynamic_cast<llama_memory_hybrid *>(memory)) { return hy->get_mem_attn(); }
+    // fork (INKKV): SJ-KVaRN lives on the full-attention (base) half of an iSWA memory
+    if (auto * hy = dynamic_cast<llama_memory_hybrid_iswa *>(memory)) {
+        llama_kv_cache * base = hy->get_mem_attn() ? hy->get_mem_attn()->get_base() : nullptr;
+        return base && base->is_sj_kvarn() ? base : nullptr;
+    }
+    if (auto * kv = dynamic_cast<llama_kv_cache_iswa *>(memory)) {
+        return kv->get_base()->is_sj_kvarn() ? kv->get_base() : nullptr;
+    }
     return nullptr;
 }
 
@@ -3698,6 +3846,12 @@ void llama_context::set_decode_phase(enum llama_decode_phase phase) {
     if (!pp_warm_async && !prompt_warm_join()) {
         throw std::runtime_error("expert cache refill failed");
     }
+    if (phase == LLAMA_DECODE_PHASE_GENERATION && ink_stream && ink_stream->armed()) {
+        // fork (INKSTREAM): back to the 512-row scratch and the refilled cache before the first decode step
+        if (!prompt_buffers_resize(1, nullptr, LLAMA_DECODE_PHASE_GENERATION)) {
+            throw std::runtime_error("failed to return the streamed prompt scratch");
+        }
+    }
     if (phase == LLAMA_DECODE_PHASE_GENERATION) {
         const char * rotate = getenv("LLAMA_MOE_CACHE_RELEASE_PROMPT");
         if (rotate && rotate[0] == '1') {
@@ -4023,6 +4177,30 @@ void llama_context::layer_inp_dev_alloc() {
 
     layer_inp_dev_dev = model.dev_output();
     auto * buft = layer_inp_dev_dev ? ggml_backend_dev_buffer_type(layer_inp_dev_dev) : ggml_backend_cpu_buffer_type();
+
+    // [T5-IDLE] H1 small-card VRAM headroom guard: when not explicitly forced via LLAMA_DSPARK_DEV_INJECT=1,
+    // require at least LLAMA_DSPARK_DEV_INJECT_MIN_FREE_MIB (default 512 MiB) free VRAM after allocation so
+    // tight 8/10/12 GB cards (including --fit off) keep CUDA Graph/pool headroom and fall back cleanly to host copies.
+    if (layer_inp_dev_dev && !ggml_backend_buft_is_host(buft)) {
+        const char * force_e = std::getenv("LLAMA_DSPARK_DEV_INJECT");
+        const bool   forced  = force_e != nullptr && std::atoi(force_e) > 0;
+        if (!forced) {
+            const char * min_e = std::getenv("LLAMA_DSPARK_DEV_INJECT_MIN_FREE_MIB");
+            const size_t min_free_bytes = (size_t) (min_e ? std::max(0, std::atoi(min_e)) : 512) << 20;
+            const size_t need_bytes = ggml_nbytes(layer_inp_dev);
+            size_t free_mem = 0, total_mem = 0;
+            ggml_backend_dev_memory(layer_inp_dev_dev, &free_mem, &total_mem);
+            if (total_mem > 0 && free_mem < need_bytes + min_free_bytes) {
+                LLAMA_LOG_INFO("%s: skipping %.2f MiB layer_inp_dev (free %.2f MiB < need + %.2f MiB headroom; set LLAMA_DSPARK_DEV_INJECT=1 to force)\n",
+                        __func__, need_bytes / 1048576.0, free_mem / 1048576.0, min_free_bytes / 1048576.0);
+                cparams.embeddings_layer_inp_dev = false;
+                layer_inp_dev     = nullptr;
+                layer_inp_dev_dev = nullptr;
+                ctx_layer_inp_dev.reset();
+                return;
+            }
+        }
+    }
 
     buf_layer_inp_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_layer_inp_dev.get(), buft));
     if (!buf_layer_inp_dev) {
@@ -5107,6 +5285,30 @@ bool llama_mtp_pipe_stats(llama_context * draft, uint64_t * n_steps, uint64_t * 
     return draft->mtp_pipe_stats(n_steps, n_deferred, n_cancel);
 }
 
+void llama_context::set_dspark_walk(int32_t n) {
+    cparams.dspark_walk = n > 0 ? n : 0;
+}
+
+void llama_context::set_dspark_ids_out(bool on) {
+    cparams.dspark_ids_out = on;
+}
+
+void llama_context::set_dspark_sample(int32_t k, float temp, const float * noise, size_t n) {
+    constexpr size_t cap = 64*16*64; // K <= 64, walk <= 16, blocks <= 64
+    if (dspark_noise.size() != cap) {
+        dspark_noise.assign(cap, 0.0f);
+    }
+    if (k <= 0 || noise == nullptr || n == 0 || n > cap || k > 64) {
+        cparams.dspark_sample_k = 0;
+        cparams.dspark_noise    = nullptr;
+        return;
+    }
+    std::copy(noise, noise + n, dspark_noise.begin());
+    cparams.dspark_sample_k = k;
+    cparams.dspark_sample_t = temp;
+    cparams.dspark_noise    = dspark_noise.data();
+}
+
 void llama_context::set_nextn_layer_offset(int32_t offset) {
     cparams.nextn_layer_offset = offset;
 }
@@ -5301,9 +5503,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
     auto pp_mark = [&](int i) {
         if (pp_phase) { const int64_t t = ggml_time_us(); pp_phase_us[i] += t - pp_t; pp_t = t; }
     };
+    // fork INKPF3: LLAMA_INKPF3_TIMING=1 logs host time of the SJ-KVaRN maintain step and of build+alloc (diagnostic)
+    static const bool ipt_on = [] { const char * e = getenv("LLAMA_INKPF3_TIMING"); return e && atoi(e) != 0; }();
+    const int64_t ipt0 = ipt_on ? ggml_time_us() : 0;
     if (b1_cur.active ? (b1_cur.ffn_phase <= 1 && !b1_seal_sj_kvarn(b1_cur.il0, b1_cur.il1)) : !maintain_sj_kvarn()) {
         ret = GGML_STATUS_FAILED;
         return nullptr;
+    }
+    if (ipt_on) {
+        LLAMA_LOG_INFO("INKPF3 maintain_sj_kvarn: %.1f ms (n_tokens %u)\n", (ggml_time_us() - ipt0)/1000.0, ubatch.n_tokens);
     }
     pp_mark(0);
 
@@ -5355,8 +5563,16 @@ build_graph:
         const char * v = getenv("LLAMA_MTP_PLAN_SLOTS");
         return v == nullptr || strcmp(v, "0") != 0; // default on; =0 turns it off
     }();
+    // [T5-IDLE] H4: also enable 2-slot scheduler plans for DFlash/DSpark (slot 0 = process/inject p35, slot 1 = draft dr)
+    // Kill switch: LLAMA_DSPARK_PLAN_SLOTS=0
+    static const bool dspark_plan_slots_env = [] {
+        const char * v = getenv("LLAMA_DSPARK_PLAN_SLOTS");
+        return v == nullptr || strcmp(v, "0") != 0; // default on; =0 turns it off
+    }();
     int plan_slot = -1;
-    if (plan_slots_env && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !graph_reuse_disable && !b1_cur.active &&
+    const bool use_plan_slots = plan_slots_env &&
+        (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || (dspark_plan_slots_env && model.arch == LLM_ARCH_DFLASH));
+    if (use_plan_slots && !graph_reuse_disable && !b1_cur.active &&
             !cparams.pipeline_parallel) {
         if (gf_res_prev_active == nullptr) {
             plan_res.fill(nullptr);
@@ -5475,6 +5691,9 @@ build_graph:
             }
         }
         const int64_t pp_inputs_t0 = b1_cur.active ? ggml_time_us() : 0;
+        if (ipt_on) {
+            LLAMA_LOG_INFO("INKPF3 pre-inputs (build/alloc incl.): %.1f ms (n_tokens %u)\n", (ggml_time_us() - ipt0)/1000.0, ubatch.n_tokens);
+        }
         res->set_inputs(&ubatch);
         if (b1_cur.active) {
             b1_pp_inputs_us += ggml_time_us() - pp_inputs_t0;
@@ -5871,6 +6090,19 @@ static bool b1_pending_publish_enabled() {
     return enabled;
 }
 
+// LLAMA_LADDER_SWA_ROWS: unset = on for Inkling 2 only (gated there), 1 = on for every SWA model, 0 = off.
+// Other SWA families stay opt-in until each one is gated (COORD-taichi 11-22).
+static bool swa_full_rows_enabled(llm_arch arch) {
+    static const int mode = [] {
+        const char * text = getenv("LLAMA_LADDER_SWA_ROWS");
+        return text && text[0] ? (text[0] == '0' ? 0 : 1) : -1;
+    }();
+    if (mode >= 0) {
+        return mode == 1;
+    }
+    return arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP;
+}
+
 bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_ext * batch,
         enum llama_decode_phase phase) {
     const char * rotate = getenv("LLAMA_MOE_CACHE_RELEASE_PROMPT");
@@ -5898,6 +6130,150 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     for (llama_seq_id s = 0; s < (llama_seq_id) n_seq_max() && alone; ++s) {
         alone = s == seq || memory->seq_pos_max(s) < 0;
     }
+    // fork (INKSTREAM): a prompt call of one sequence above 512 rows lends the MoE cache and streams the experts;
+    // a writing-sized call (<= 32 rows) or the generation phase returns the scratch and refills the cache below.
+    bool ink_refill = false;
+    uint32_t loan_cross = 512;
+    if (ink_stream && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+        static const uint32_t ink_min = [] {
+            const char * e = getenv("LLAMA_INK_STREAM_MIN_ROWS");
+            const long v = e && e[0] ? strtol(e, nullptr, 10) : 512;
+            return v >= 32 && v <= 65536 ? (uint32_t) v : 512u;
+        }();
+        // fork (CACHELOAN): while the cache holds the loan, a prompt above the crossover streams (a smaller one runs in
+        // chunks of the small reserve through the cache, see below)
+        loan_cross = ink_loan && ink_loan_grown ? ink_loan_cross(ink_min) : ink_min;
+        const uint32_t stream_min = ink_loan && ink_loan_grown ? loan_cross : ink_min;
+        if (ink_loan_chunk_n > 0) {
+            // the previous call was a chunked short prompt: its time up to this call is its cost
+            // (an idle gap or other work before this call inflates it: a sample above 3x the mean or 30 s is dropped)
+            const double ms = (ggml_time_us() - ink_loan_chunk_t0)/1000.0/ink_loan_chunk_n;
+            if (ms*ink_loan_chunk_n < 30000.0 && (ink_loan_chunk_ms <= 0 || ms < 3.0*ink_loan_chunk_ms)) {
+                ink_loan_chunk_ms = ink_loan_chunk_ms > 0 ? 0.5*(ink_loan_chunk_ms + ms) : ms;
+            }
+            ink_loan_chunk_n = 0;
+        }
+        const bool stream_call = alone && n_tokens > stream_min && phase != LLAMA_DECODE_PHASE_GENERATION;
+        if (stream_call && !ink_stream->armed() && ink_stream->ok() && ink_stream_fails < 2) {
+            ink_stream_take();
+        } else if (ink_stream->armed() && !stream_call && (n_tokens <= 32 || phase == LLAMA_DECODE_PHASE_GENERATION)) {
+            ink_refill = ink_stream_release(n_tokens == 0 ? "scratch return" : "writing call");
+        }
+        // a refill that failed earlier is retried on every call until the cache is back
+        // (rate-limited: a failing multi-GB alloc and a graph reset per decode token would cost more than it saves)
+        static uint32_t ink_retry = 0;
+        ink_refill = ink_refill || (!ink_stream->armed() && moe_cache && moe_cache->suspended() && (n_tokens == 0 || ++ink_retry % 64 == 0));
+    }
+    const bool ink_armed = ink_stream && ink_stream->armed();
+    // refill the hot experts once the prompt scratch is back to its boot size
+    auto ink_cache_refill = [&]() {
+        if (!ink_refill || !moe_cache) {
+            return true;
+        }
+        const int64_t t0 = ggml_time_us();
+        for (ggml_backend_t backend : backend_ptrs) {
+            auto dev = ggml_backend_get_device(backend);
+            if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                continue;
+            }
+            using trim_fn  = size_t (*)(ggml_backend_t);
+            using reset_fn = bool (*)(ggml_backend_t);
+            auto reg   = ggml_backend_dev_backend_reg(dev);
+            auto trim  = (trim_fn)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_trim");
+            auto reset = (reset_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_reset");
+            // the temporary pool grew with the prompt ubatches: give it back before the banks are allocated
+            if (trim && reset && reset(backend)) {
+                trim(backend);
+            }
+        }
+        for (auto & res : gf_res_prev) {
+            res.reset();
+        }
+        gf_res_prev_active = nullptr;
+        // fork (CACHELOAN): at the small reserve the cache takes the free VRAM less a decode margin
+        // (LLAMA_INK_LOAN_MARGIN_MIB, default 256: the CUDA pool of decode and short-prompt chunks)
+        static const size_t loan_margin = [] {
+            const char * e = getenv("LLAMA_INK_LOAN_MARGIN_MIB");
+            const long v = e && e[0] ? strtol(e, nullptr, 10) : 256;
+            return (size_t) std::max(64l, v) << 20;
+        }();
+        auto gpu_free = [&]() {
+            size_t free = 0, total = 0;
+            for (ggml_backend_t backend : backend_ptrs) {
+                auto dev = ggml_backend_get_device(backend);
+                if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    ggml_backend_dev_memory(dev, &free, &total);
+                    break;
+                }
+            }
+            return free;
+        };
+        const size_t size0 = moe_cache->size();
+        bool grown = false;
+        if (ink_loan && sched_reserve_tokens == ink_loan_rows) {
+            const size_t free = gpu_free();
+            const size_t cap  = llama_moe_cache_host_expert_bytes(model) + (size_t(64) << 20);
+            const size_t want = std::min(cap, free > loan_margin ? free - loan_margin : 0);
+            if (want > ink_loan_boot && moe_cache->resize(want)) {
+                grown = moe_cache->size() > ink_loan_boot;
+            } else {
+                moe_cache->resize(ink_loan_boot);
+            }
+            LLAMA_LOG_WARN("%s: [CACHELOAN] resize %.0f -> %.0f MiB (free %.0f MiB at the %u-row reserve, margin %.0f MiB)\n", __func__,
+                    size0/1048576.0, moe_cache->size()/1048576.0, free/1048576.0, ink_loan_rows, loan_margin/1048576.0);
+        } else if (ink_loan && moe_cache->size() != ink_loan_boot) {
+            moe_cache->resize(ink_loan_boot);
+            LLAMA_LOG_WARN("%s: [CACHELOAN] resize %.0f -> %.0f MiB (boot size, reserve %u rows)\n", __func__,
+                    size0/1048576.0, moe_cache->size()/1048576.0, sched_reserve_tokens);
+        }
+        bool ok = moe_cache->resume();
+        if (!ok && grown) {
+            // fallback (WDDM can refuse a large allocation right after the frees): the boot size
+            moe_cache->resize(ink_loan_boot);
+            grown = false;
+            LLAMA_LOG_WARN("%s: [CACHELOAN] resize back to %.0f MiB: the grown banks did not allocate\n", __func__, moe_cache->size()/1048576.0);
+            ok = moe_cache->resume();
+        }
+        if (!ok) {
+            ink_loan_grown = false;
+            LLAMA_LOG_ERROR("%s: [INKSTREAM] no VRAM to refill the MoE cache; decode runs its experts on the host until it fits\n", __func__);
+            return true;
+        }
+        // the reserve above ran without the cache (its expert ops on the host): reserve again with it
+        sched_need_reserve = true;
+        if (grown) {
+            // invariant: the reserve with the cache fits and leaves half the margin, else back to the boot size
+            bool fits = true;
+            try {
+                sched_reserve();
+            } catch (const std::exception & e) {
+                LLAMA_LOG_WARN("%s: [CACHELOAN] reserve with the grown cache failed: %s\n", __func__, e.what());
+                fits = false;
+            }
+            const size_t free = gpu_free();
+            if (!fits || free < loan_margin/2) {
+                moe_cache->suspend();
+                moe_cache->resize(ink_loan_boot);
+                grown = false;
+                LLAMA_LOG_WARN("%s: [CACHELOAN] resize back to %.0f MiB (free after the reserve %.0f MiB)\n", __func__,
+                        moe_cache->size()/1048576.0, free/1048576.0);
+                if (!moe_cache->resume()) {
+                    ink_loan_grown = false;
+                    LLAMA_LOG_ERROR("%s: [INKSTREAM] no VRAM to refill the MoE cache; decode runs its experts on the host until it fits\n", __func__);
+                    return true;
+                }
+                sched_need_reserve = true;
+            } else {
+                LLAMA_LOG_WARN("%s: [CACHELOAN] grown cache %.0f MiB, %.0f MiB free after the %u-row reserve\n", __func__,
+                        moe_cache->size()/1048576.0, free/1048576.0, sched_reserve_tokens);
+            }
+        }
+        ink_loan_grown = grown;
+        const double ms = (ggml_time_us() - t0)/1000.0;
+        ink_loan_refill_ms = ink_loan_refill_ms > 0 ? 0.5*(ink_loan_refill_ms + ms) : ms;
+        LLAMA_LOG_WARN("%s: [INKSTREAM] MoE cache refilled in %.1f ms\n", __func__, ms);
+        return true;
+    };
     // fork: n_tokens contains only the incoming rows after prompt-cache reuse.
     uint32_t rows = 512;
     // fork VRAMFIT: writing-phase scratch is 16 rows instead of 512 (LLAMA_DECODE_SCRATCH_ROWS=N, 1..512;
@@ -5938,7 +6314,8 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             ((cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
               (b1_cache_device_pending ? b1_pending_publish_enabled() && n_tokens <= pending_rows : b1_cache_device_active)) || // pending: decode() publishes
              (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer && compute_peer->b1_cache_device_active &&
-              !compute_peer->b1_cache_device_pending && compute_peer->sched_reserve_tokens <= decode_rows));
+              !compute_peer->b1_cache_device_pending && compute_peer->sched_reserve_tokens <=
+                    std::max(decode_rows, compute_peer->ink_loan_grown ? compute_peer->ink_loan_rows : 0u)));
     static bool small_logged = false;
     if (!small_logged && decode_rows && small_rows && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
         small_logged = true;
@@ -5973,8 +6350,64 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         }
     } else if (alone && n_tokens > 3072) {
         rows = n_tokens < 16384 ? std::min(2048u, n_tokens) : std::min(cparams.n_ubatch, n_tokens);
+        // fork INKPF3: an Inkling 2 server batch of 4096 (-b/-ub 4096) ran as 2048-row ubatches under the rule above
+        // (only batches of >= 16384 tokens reach n_ubatch). LLAMA_INK_PROMPT_ROWS=N lets an Inkling batch run at up to
+        // N rows (still capped by n_ubatch and the dynamic ceiling below); 0 or unset = the rule above.
+        static const uint32_t ink_rows = [] {
+            const char * text = getenv("LLAMA_INK_PROMPT_ROWS");
+            const long value = text && text[0] ? strtol(text, nullptr, 10) : 0;
+            return value > 0 && value <= 16384 ? (uint32_t) value : 0u;
+        }();
+        if (ink_rows && (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) &&
+                cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !b1_cache_device_active) {
+            // only ever raises rows (never below the rule above); no expert-cache borrow on small cards
+            rows = std::max(rows, std::min({cparams.n_ubatch, ink_rows, std::max(GGML_PAD(n_tokens, 512u), sched_reserve_tokens)}));
+        }
+    } else if (alone && dynamic_ubatch && rows == 512 && n_tokens > 512 && model.hparams.swa_type != LLAMA_SWA_TYPE_NONE &&
+            cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !b1_cache_device_active && swa_full_rows_enabled(model.arch)) {
+        // fork INKPREFILL: the SWA cache is sized n_swa + n_ubatch, so 512-row pieces of a server batch still attend
+        // over all n_swa + n_ubatch cells (Inkling 2 Mini at ub 2048: 3,072 cells, not 1,536) and pay that mask and
+        // attention work twice. Run the batch at its own size up to n_ubatch; the dynamic ceiling below still caps it.
+        // 32K cold prefill, 3090, fused mask: 1,763 tok/s at 512 rows vs 2,226 at 2,048. LLAMA_LADDER_SWA_ROWS=0 off.
+        // Rounded up to 512 and never below the current reserve, so a batch tail or a follow-up does not re-reserve;
+        // not while the expert cache is live (a bigger scratch would borrow from it: small cards with offload).
+        rows = std::min(cparams.n_ubatch, std::max(GGML_PAD(n_tokens, 512u), sched_reserve_tokens));
     }
     rows = std::min(rows, cparams.n_ubatch);
+    if (ink_rows_cap && !ink_armed) {
+        rows = std::min(rows, 512u);
+    }
+    if (ink_loan && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !ink_armed && (ink_refill || ink_loan_grown)) {
+        // fork (CACHELOAN): the refill call and, while the cache holds the loan, decode and short single-sequence prompts
+        // (up to the crossover) run at the small reserve; anything else first gives the loan back (boot size)
+        // the switch to generation (set_decode_phase) comes without a batch: alone when at most one sequence has cells
+        bool loan_alone = alone;
+        if (!batch && phase == LLAMA_DECODE_PHASE_GENERATION && memory) {
+            int n_seq = 0;
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq_max(); ++s) {
+                n_seq += memory->seq_pos_max(s) >= 0 ? 1 : 0;
+            }
+            loan_alone = n_seq <= 1;
+        }
+        if (loan_alone && (n_tokens <= ink_loan_rows || phase == LLAMA_DECODE_PHASE_GENERATION ||
+                    (ink_loan_grown && n_tokens <= loan_cross && phase != LLAMA_DECODE_PHASE_GENERATION))) {
+            rows = ink_loan_rows;
+            if (n_tokens > ink_loan_rows && phase != LLAMA_DECODE_PHASE_GENERATION) {
+                ink_loan_chunk_t0 = ggml_time_us();
+                ink_loan_chunk_n  = (n_tokens + ink_loan_rows - 1) / ink_loan_rows;
+                LLAMA_LOG_INFO("%s: [CACHELOAN] %u-token prompt in %u chunks of %u rows through the cache\n", __func__,
+                        n_tokens, ink_loan_chunk_n, ink_loan_rows);
+            }
+        } else if (ink_loan_grown) {
+            ink_loan_shrink(loan_alone ? "prompt above the crossover, streamer off" : "shared slots");
+        }
+    }
+    if (ink_armed && n_tokens > 32) {
+        // fork (INKSTREAM): each ubatch streams every visit's experts once, so the larger the ubatch the fewer bytes
+        // per token. Rounded up to 512 and never below the current reserve (a batch tail keeps the scratch); the
+        // dynamic ceiling below still gives rows back when the card runs short.
+        rows = std::min(cparams.n_ubatch, std::max(GGML_PAD(n_tokens, 512u), sched_reserve_tokens));
+    }
     // fork: packed prefill grows single-layer graphs, not a full-model MoE graph.
     const char * packed = getenv("LLAMA_B1_FFN");
     if (alone && n_tokens >= 16384 && packed && packed[0] == '1' &&
@@ -6010,39 +6443,109 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             bool grow = true;
             bool gpu = false;
             const uint32_t next = std::min(std::min(cparams.n_ubatch, 4096u), dynamic_ubatch_rows * 2);
-            for (auto backend : backend_ptrs) {
+            // fork: LLAMA_UB_LADDER_HOLD (default on). The 2 GiB margin gates growth only: rows that the last prompt
+            // reserve already held fit again, so a big -c that leaves less than the margin free (262K: 1.3 GiB) no
+            // longer halves the prompt rows to 256 (-30% prompt at 100K fill). A cut needs free < floor (512 MiB, or
+            // the small-card margin), or a return to the ceiling that would not fit in free - floor, sized from the
+            // last prompt reserve (not the 16-row writing scratch). Writing-phase checks never cut. =0 restores the
+            // old cut at the full margin.
+            static const bool hold = [] { const char * e = getenv("LLAMA_UB_LADDER_HOLD"); return !e || !e[0] || atoi(e) != 0; }();
+            if (hold && dynamic_ubatch_pp_bytes.size() != backend_ptrs.size()) {
+                dynamic_ubatch_pp_bytes.assign(backend_ptrs.size(), 0);
+            }
+            for (size_t bi = 0; bi < backend_ptrs.size(); ++bi) {
+                auto backend = backend_ptrs[bi];
                 auto dev = ggml_backend_get_device(backend);
                 if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
                 gpu = true;
                 size_t free = 0, total = 0;
                 ggml_backend_dev_memory(dev, &free, &total);
                 const size_t margin = total >= (size_t(16) << 30) ? size_t(2) << 30 : size_t(64) << 20;
-                cut = cut || free < margin;
+                const size_t floor = std::min(margin, size_t(512) << 20);
                 // fork: budget from allocated rows, which may be writing-sized after a turn.
                 const size_t bytes = ggml_backend_sched_get_buffer_size(sched.get(), backend);
                 const uint32_t allocated = std::max(1u, sched_reserve_tokens ? sched_reserve_tokens : cparams.n_ubatch);
                 const double extra = double(bytes) * (next - std::min(next, allocated)) / allocated;
                 const double current_extra = double(bytes) *
                         (dynamic_ubatch_rows - std::min(dynamic_ubatch_rows, allocated)) / allocated;
-                cut = cut || (dynamic_ubatch_rows > allocated &&
-                        current_extra + margin + (size_t(64) << 20) >= double(free));
+                if (!hold) {
+                    cut = cut || free < margin;
+                    cut = cut || (dynamic_ubatch_rows > allocated &&
+                            current_extra + margin + (size_t(64) << 20) >= double(free));
+                } else if (prompt) {
+                    double need = current_extra;
+                    if (dynamic_ubatch_pp_rows > 0 && dynamic_ubatch_pp_bytes[bi] > 0) {
+                        // a shorter prompt reserve since (e.g. 512 rows) scales up linearly to the ceiling
+                        const double pp = double(dynamic_ubatch_pp_bytes[bi]) *
+                                std::max(1.0, double(dynamic_ubatch_rows) / dynamic_ubatch_pp_rows);
+                        need = std::max(0.0, pp - double(bytes));
+                    }
+                    cut = cut || free < floor;
+                    cut = cut || (dynamic_ubatch_rows > allocated && need + floor >= double(free));
+                }
                 grow = grow && free > margin && extra + (size_t(64) << 20) < double(free - margin);
             }
             const uint32_t previous = dynamic_ubatch_rows;
-            if (gpu && cut) {
+            if (gpu && ink_armed) {
+                // fork (INKSTREAM): pick the largest power-of-two ceiling that fits outright instead of one halving
+                // per check (one halving left a 2048 -> 1024 step that overran an 8 GB card by ~190 MiB). Besides the
+                // linear compute-buffer growth, mul_mat_id takes its gathered rows (expert inputs, gate_up and down
+                // outputs, f32, top-k per token) from the CUDA pool at compute time, outside the reserved buffer:
+                // charged for any ceiling above the current reserve, with 25% slack.
+                const auto & hp = model.hparams;
+                uint32_t ff_max = 0;
+                for (uint32_t il = 0; il < hp.n_layer(); ++il) { ff_max = std::max(ff_max, hp.n_ff_exp(il)); }
+                const double per_row = 1.25 * 4.0 * hp.n_expert_used_max() * (hp.n_embd + 3.0 * ff_max);
+                const uint32_t allocated = std::max(1u, sched_reserve_tokens ? sched_reserve_tokens : cparams.n_ubatch);
+                uint32_t pick = 512;
+                double log_free = 0.0, log_need = 0.0; // the smallest ceiling above 512 that was tried
+                for (uint32_t r = std::min(cparams.n_ubatch, 4096u); r > 512; r /= 2) {
+                    bool fits = true;
+                    for (auto backend : backend_ptrs) {
+                        auto dev = ggml_backend_get_device(backend);
+                        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) { continue; }
+                        size_t free = 0, total = 0;
+                        ggml_backend_dev_memory(dev, &free, &total);
+                        const double margin = double(total >= (size_t(16) << 30) ? size_t(2) << 30 : size_t(64) << 20) +
+                                double(size_t(64) << 20);
+                        const double bytes = double(ggml_backend_sched_get_buffer_size(sched.get(), backend));
+                        if (r > allocated) {
+                            log_free = double(free); log_need = bytes * (r - allocated) / allocated + per_row * r + margin;
+                            fits = fits && bytes * (r - allocated) / allocated + per_row * r + margin < double(free);
+                        } else {
+                            // at or below the reserve: its pool is in use and counted in free; a smaller ceiling
+                            // gets back its share of the compute buffer
+                            fits = fits && double(size_t(64) << 20) < double(free) + bytes * (allocated - r) / allocated;
+                        }
+                    }
+                    if (fits) { pick = r; break; }
+                }
+                dynamic_ubatch_rows = std::min(pick, std::max(512u, std::min(cparams.n_ubatch, 4096u)));
+                if (log_need > 0.0) {
+                    LLAMA_LOG_WARN("%s: [INKSTREAM] ceiling %u rows (reserved %u; next step needs %.0f MiB, free %.0f MiB)\n",
+                                   __func__, dynamic_ubatch_rows, allocated, log_need / 1048576.0, log_free / 1048576.0);
+                }
+            } else if (gpu && cut) {
                 dynamic_ubatch_rows = std::max(std::max(256u, cparams.n_seq_max), dynamic_ubatch_rows / 2);
             } else if (gpu && grow) {
                 dynamic_ubatch_rows = next;
             }
             if (previous != dynamic_ubatch_rows) {
-                LLAMA_LOG_INFO("%s: dynamic prompt ceiling %u -> %u rows\n", __func__, previous, dynamic_ubatch_rows);
+                if (dynamic_ubatch_rows < previous) {
+                    LLAMA_LOG_WARN("%s: dynamic prompt ceiling %u -> %u rows\n", __func__, previous, dynamic_ubatch_rows);
+                } else {
+                    LLAMA_LOG_INFO("%s: dynamic prompt ceiling %u -> %u rows\n", __func__, previous, dynamic_ubatch_rows);
+                }
             }
         }
         if (prompt) { rows = std::min(rows, dynamic_ubatch_rows); }
     }
     const bool trim_packed = n_tokens == 0 && (b1_ffn_scratch_active || b1_layer_scratch_active);
     if (rows == sched_reserve_tokens && !trim_packed && !sched_need_reserve) {
-        return true;
+        if (ink_armed) {
+            ink_stream_tokens += n_tokens;
+        }
+        return ink_cache_refill();
     }
     synchronize();
     for (ggml_backend_t backend : backend_ptrs) {
@@ -6078,7 +6581,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             if (!dynamic_ubatch || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) { throw; }
             const uint32_t floor = std::min(cparams.n_ubatch, std::max(256u, cparams.n_seq_max));
             LLAMA_LOG_WARN("%s: dynamic scratch %u rows failed: %s\n", __func__, rows, error.what());
-            if (rows <= floor) { sched_need_reserve = true; return false; }
+            if (rows <= floor) { sched_need_reserve = true; ink_cache_refill(); return false; }
             rows = std::max(floor, rows / 2);
             dynamic_ubatch_rows = rows;
         }
@@ -6092,7 +6595,126 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     }
     LLAMA_LOG_INFO("%s: turn scratch %u -> %u rows, %u uncached tokens, %s, %s\n", __func__, previous, rows,
             n_tokens, cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT ? "target" : "draft", alone ? "alone" : "shared slots");
+    if (ink_armed) {
+        ink_stream_tokens += n_tokens;
+        if (rows != previous) {
+            LLAMA_LOG_WARN("%s: [INKSTREAM] prompt ubatch %u rows (was %u)\n", __func__, rows, previous);
+        }
+        ink_stream_rows_max = std::max(ink_stream_rows_max, rows);
+    }
+    return ink_cache_refill();
+}
+
+bool llama_context::ink_stream_take() {
+    synchronize();
+    const int64_t t_take0 = ggml_time_us();
+    if (!ink_stream->prepare()) {
+        ink_stream_fails = 2;
+        return false;
+    }
+    const size_t lent = moe_cache ? moe_cache->suspend() : 0;
+    sched_need_reserve = true; // any graph built so far reads the banks: rebuild (the resize path drops the old graphs)
+    if (!ink_stream->arm()) {
+        if (moe_cache && !moe_cache->resume()) {
+            LLAMA_LOG_ERROR("%s: [INKSTREAM] cannot refill the MoE cache (retried on the next calls)\n", __func__);
+        }
+        ink_stream_fails++;
+        LLAMA_LOG_WARN("%s: [INKSTREAM] streamer not armed (%d), this prompt keeps the normal path\n", __func__, ink_stream_fails);
+        return false;
+    }
+    ink_stream_fails = 0;
+    // the ladder was cut while the cache held the card: start the prompt ceiling high again and check it now; the cut
+    // test below gives rows back if the lent VRAM does not fund them
+    if (dynamic_ubatch) {
+        dynamic_ubatch_rows = 256;
+        while (dynamic_ubatch_rows < 4096 && dynamic_ubatch_rows * 2 <= cparams.n_ubatch) {
+            dynamic_ubatch_rows *= 2;
+        }
+        dynamic_ubatch_pp_check_us = 0;
+    }
+    sched_need_reserve = true; // the graph reads the slots now
+    ink_stream_tokens   = 0;
+    ink_stream_rows_max = 0;
+    ink_stream_t0_us    = ggml_time_us();
+    {
+        const double ms = (ink_stream_t0_us - t_take0)/1000.0;
+        ink_loan_take_ms = ink_loan_take_ms > 0 ? 0.5*(ink_loan_take_ms + ms) : ms;
+    }
+    LLAMA_LOG_WARN("%s: [INKSTREAM] prompt: MoE cache lent (%.0f MiB), 2 expert slots of %.1f MiB armed\n", __func__,
+            lent/1048576.0, ink_stream->slot_bytes()/1048576.0);
     return true;
+}
+
+bool llama_context::ink_stream_release(const char * why) {
+    synchronize();
+    ink_stream->disarm();
+    const llama_ink_stream_stats st = ink_stream->take_stats();
+    sched_need_reserve = true; // the graph reads the MoE cache again
+    const double t = (ggml_time_us() - ink_stream_t0_us)/1e6;
+    LLAMA_LOG_WARN("%s: [INKSTREAM] prompt done (%s): %llu tokens in %.2f s (%.1f tok/s), ubatch up to %u rows, "
+            "%llu visit uploads, %.2f GiB streamed, %.1f ms host wait\n", __func__, why,
+            (unsigned long long) ink_stream_tokens, t, t > 0 ? ink_stream_tokens/t : 0.0, ink_stream_rows_max,
+            (unsigned long long) st.uploads, st.bytes_h2d/1073741824.0, st.t_wait_us/1000.0);
+    if (ink_stream_tokens > 0 && ink_stream_rows_max > 0) {
+        const double n_ub = (double) ((ink_stream_tokens + ink_stream_rows_max - 1) / ink_stream_rows_max);
+        const double ms   = t*1000.0/n_ub;
+        ink_loan_pass_ms = ink_loan_pass_ms > 0 ? 0.5*(ink_loan_pass_ms + ms) : ms;
+    }
+    return true;
+}
+
+// fork (CACHELOAN): the largest prompt that runs in chunks of the small reserve through the grown cache. From the measured
+// costs: n/rows chunks against lending the cache, streamed ubatches and the refill; ink_min until both were measured.
+// LLAMA_INK_LOAN_MIN_ROWS=N fixes it.
+uint32_t llama_context::ink_loan_cross(uint32_t ink_min) const {
+    static const long fixed = [] {
+        const char * e = getenv("LLAMA_INK_LOAN_MIN_ROWS");
+        return e && e[0] ? strtol(e, nullptr, 10) : -1l;
+    }();
+    if (fixed >= 0) {
+        return (uint32_t) std::max<long>(ink_loan_rows, std::min<long>(fixed, ink_min));
+    }
+    if (ink_loan_chunk_ms <= 0 || ink_loan_pass_ms <= 0) {
+        return ink_min;
+    }
+    const uint32_t rows_s = std::max(512u, std::min(cparams.n_ubatch, 4096u));
+    for (uint32_t n = ink_loan_rows + 1; n <= ink_min; ++n) {
+        const double chunk  = ((n + ink_loan_rows - 1) / ink_loan_rows)*ink_loan_chunk_ms;
+        const double stream = ink_loan_take_ms + ink_loan_refill_ms + ((n + rows_s - 1) / rows_s)*ink_loan_pass_ms;
+        if (chunk > stream) {
+            return n - 1;
+        }
+    }
+    return ink_min;
+}
+
+// fork (CACHELOAN): give the loan back before a call that needs the normal reserve (boot cache size)
+void llama_context::ink_loan_shrink(const char * why) {
+    synchronize();
+    const int64_t t0 = ggml_time_us();
+    for (ggml_backend_t backend : backend_ptrs) {
+        auto dev = ggml_backend_get_device(backend);
+        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        using reset_fn = bool (*)(ggml_backend_t);
+        auto reset = (reset_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_graph_reset");
+        if (reset) {
+            reset(backend);
+        }
+    }
+    for (auto & res : gf_res_prev) {
+        res.reset();
+    }
+    gf_res_prev_active = nullptr;
+    const size_t size0 = moe_cache->size();
+    moe_cache->suspend();
+    moe_cache->resize(ink_loan_boot);
+    const bool ok = moe_cache->resume();
+    ink_loan_grown = false;
+    sched_need_reserve = true;
+    LLAMA_LOG_WARN("%s: [CACHELOAN] resize %.0f -> %.0f MiB (%s) in %.1f ms%s\n", __func__, size0/1048576.0,
+            moe_cache->size()/1048576.0, why, (ggml_time_us() - t0)/1000.0, ok ? "" : ", refill failed (retried)");
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
@@ -7386,7 +8008,9 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         model.arch == LLM_ARCH_NANBEIGE ||
         model.arch == LLM_ARCH_MINIMAX_01 ||
         model.arch == LLM_ARCH_MINIMAX_M3 ||
-        model.arch == LLM_ARCH_HY_V4) {
+        model.arch == LLM_ARCH_HY_V4 ||
+        model.arch == LLM_ARCH_INKLING2 ||
+        model.arch == LLM_ARCH_INKLING2_LOOP) {
         res = std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
     } else if (model.arch == LLM_ARCH_DFLASH && model.hparams.dflash_selector_rank > 0) {
         // DFlash2's convolutions and selector are shape work rather than matmuls,
@@ -7502,6 +8126,33 @@ static void ubatch_prepare_reserve(
 
 ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
+    // INKKV v2 with several sequences: a one-sequence prompt ubatch takes the far/near split (its [n_kv, T] far mask)
+    // and a several-sequence one the row-chunked dense path; size the buffers for both (the larger per backend)
+    if (n_seqs > 1 && n_tokens > n_seqs && !inkkv_dual_reserve_busy) {
+        const llama_kv_cache_iswa * iswa = dynamic_cast<const llama_kv_cache_iswa *>(memory.get());
+        if (!iswa) {
+            if (const auto * hyb = dynamic_cast<const llama_memory_hybrid_iswa *>(memory.get())) {
+                iswa = hyb->get_mem_attn();
+            }
+        }
+        if (iswa && iswa->inkkv_near_copy() && iswa->get_base()->is_sj_kvarn()) {
+            struct busy_guard { bool & b; ~busy_guard() { b = false; } } guard{inkkv_dual_reserve_busy};
+            inkkv_dual_reserve_busy = true;
+            std::vector<size_t> s1(sizes ? backend_ptrs.size() : 0, 0);
+            // the one-sequence graph on a one-stream view (a full-cache context covers every stream)
+            const auto mctx1 = memory->init_full_single_seq();
+            ggml_cgraph * g1 = graph_reserve(n_tokens, 1, std::min(n_outputs, n_tokens), mctx1.get(), split_only, sizes ? s1.data() : nullptr);
+            // several-sequence ubatches carry at most inkkv_mix_max() tokens per sequence (llama_kv_cache_iswa::init_batch)
+            const uint32_t n_mix = std::min(n_tokens, n_seqs*llama_kv_cache_iswa::inkkv_mix_max());
+            ggml_cgraph * gn = g1 ? graph_reserve(n_mix, n_seqs, std::min(n_outputs, n_mix), mctx, split_only, sizes) : nullptr;
+            if (gn && sizes) {
+                for (size_t i = 0; i < s1.size(); ++i) {
+                    sizes[i] = std::max(sizes[i], s1[i]);
+                }
+            }
+            return gn;
+        }
+    }
     const bool qwen_chain = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.arch == LLM_ARCH_QWEN4EXP && cparams.mtp_chain;
     if (qwen_chain) {
         GGML_ASSERT(n_seqs == 1);
@@ -7588,6 +8239,34 @@ ggml_cgraph * llama_context::graph_reserve(
         GGML_ASSERT(!sizes);
         LLAMA_LOG_ERROR("%s: failed to allocate compute buffers\n", __func__);
         return nullptr;
+    }
+    // debug (INKSTREAM): LLAMA_GRAPH_MEM_TOP=N lists the N largest GPU-assigned graph tensors after a reserve, and the
+    // GPU bytes by op, to see what scales the compute buffer with rows. Off by default.
+    if (static const int top = getenv("LLAMA_GRAPH_MEM_TOP") ? atoi(getenv("LLAMA_GRAPH_MEM_TOP")) : 0; top > 0 && !split_only) {
+        // the reserve ends with a sched reset (no backend ids left): split again to read them, then reset
+        ggml_backend_sched_split_graph(sched.get(), gf);
+        std::vector<std::pair<size_t, ggml_tensor *>> v;
+        std::map<std::string, size_t> by_op;
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            ggml_tensor * t = ggml_graph_node(gf, i);
+            ggml_backend_t b = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+            auto * dev = b ? ggml_backend_get_device(b) : nullptr;
+            if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU || t->view_src) { continue; }
+            v.emplace_back(ggml_nbytes(t), t);
+            by_op[ggml_op_desc(t)] += ggml_nbytes(t);
+        }
+        std::sort(v.begin(), v.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+        LLAMA_LOG_WARN("%s: [MEMTOP] tokens %u outputs %u: %zu GPU nodes\n", __func__, n_tokens, n_outputs, v.size());
+        for (int i = 0; i < std::min<int>(top, (int) v.size()); ++i) {
+            const ggml_tensor * t = v[i].second;
+            LLAMA_LOG_WARN("%s: [MEMTOP] %8.2f MiB %-12s %-36s [%lld %lld %lld %lld] %s\n", __func__, v[i].first / 1048576.0,
+                           ggml_op_desc(t), t->name, (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2],
+                           (long long) t->ne[3], ggml_type_name(t->type));
+        }
+        for (const auto & [op, bytes] : by_op) {
+            LLAMA_LOG_WARN("%s: [MEMTOP] op %-14s %10.2f MiB (sum of node sizes, not live)\n", __func__, op.c_str(), bytes / 1048576.0);
+        }
+        ggml_backend_sched_reset(sched.get());
     }
 
     return gf;
@@ -8812,6 +9491,7 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
         /*.res         =*/ res,
     };
     p.ple_pf = ple_pf.get();
+    p.moe_stream = ink_stream && ink_stream->armed() ? ink_stream.get() : nullptr;
     p.mtp_tok_row = mtp_pipe.active;
     p.moe_onepath_live = ggml_moe_bank_onepath_live();
     if (b1_cur.active) {
@@ -8922,6 +9602,11 @@ bool llama_context::sched_copy_mtp_inputs(ggml_backend_t backend, const ggml_ten
 
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
     auto * lctx = static_cast<llama_context *>(user_data);
+
+    // fork (INKSTREAM): the visit maps of the prompt expert streamer
+    if (lctx->ink_stream && lctx->ink_stream->copy(backend, src, dst)) {
+        return true;
+    }
 
     // fork: pack arena expert planes without copying the intervening roles.
     const size_t expert_bytes = src->nb[1] * src->ne[1];
@@ -10292,6 +10977,12 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
     if (mtp_feedback.buf) {
         ret[ggml_backend_buffer_get_type(mtp_feedback.buf.get())].context += ggml_backend_buffer_get_size(mtp_feedback.buf.get());
     }
+    if (buf_layer_inp_dev) {
+        ret[ggml_backend_buffer_get_type(buf_layer_inp_dev.get())].context += ggml_backend_buffer_get_size(buf_layer_inp_dev.get());
+    }
+    if (buf_h_nextn_dev) {
+        ret[ggml_backend_buffer_get_type(buf_h_nextn_dev.get())].context += ggml_backend_buffer_get_size(buf_h_nextn_dev.get());
+    }
     if (model.no_alloc()) {
         for (size_t i = 0; i < backends.size(); ++i) {
             ggml_backend_t             backend = backends[i].get();
@@ -10806,9 +11497,22 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
     }
     // (after the LSA check, so a refusal reports the LSA reason first)
     if (params.sj_kvarn_bits_k > 0 || params.sj_kvarn_bits_v > 0) {
+        const bool inkling = model->arch == LLM_ARCH_INKLING2 || model->arch == LLM_ARCH_INKLING2_LOOP ||
+                (model->arch == LLM_ARCH_DFLASH && model->hparams.dspark_markov_rank > 0 && model->hparams.swa_type != LLAMA_SWA_TYPE_NONE);
         for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
             if (!model->hparams.has_kv(il) || model->hparams.is_recr(il)) {
                 continue;
+            }
+            if (inkling) {
+                // INKKV: Inkling's SWA layers keep an F16 cache; the full-attention layers pack two 128-channel KV heads
+                // into one 256-channel row (llama_kv_cache_iswa)
+                if (model->hparams.is_swa(il)) {
+                    continue;
+                }
+                if (model->hparams.n_embd_head_k(il) == 128 && model->hparams.n_embd_head_v(il) == 128 &&
+                        model->hparams.n_head_kv(il) % 2 == 0) {
+                    continue;
+                }
             }
             if (model->hparams.n_embd_head_k(il) != 256 || model->hparams.n_embd_head_v(il) != 256) {
                 LLAMA_LOG_ERROR("%s: SJ-KVaRN cache requires 256-channel K/V heads (layer %u has %u/%u)\n", __func__,
@@ -11137,6 +11841,18 @@ bool llama_supports_embd_row(const llama_context * ctx) {
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
     ctx->set_embeddings_layer_inp(lid, value);
+}
+
+void llama_set_dspark_walk(llama_context * ctx, int32_t n) {
+    ctx->set_dspark_walk(n);
+}
+
+void llama_set_dspark_ids_out(llama_context * ctx, bool on) {
+    ctx->set_dspark_ids_out(on);
+}
+
+void llama_set_dspark_sample(llama_context * ctx, int32_t k, float temp, const float * noise, size_t n) {
+    ctx->set_dspark_sample(k, temp, noise, n);
 }
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {

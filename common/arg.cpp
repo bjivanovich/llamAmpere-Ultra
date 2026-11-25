@@ -9,6 +9,7 @@
 #include "json-schema-to-grammar.h"
 #include "json.h"
 #include "llama.h"
+#include "gguf.h"
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -547,6 +548,33 @@ static std::vector<common_download_task> build_url_tasks(const common_params_mod
     return tasks;
 }
 
+// INKKV: Inkling 2 ships the SJ-KVaRN 4/4 KV cache (Jake 11-22). Applied here, once the model path is final and before
+// anything reads the KV settings, so the default run is the same as -ctk sjkvarn4 -ctv sjkvarn4. Only when K/V are left at
+// the default F16, no SJ-KVaRN bits are set and flash attention is not off. LLAMA_INK_KV44=0 = the plain F16 cache.
+static void common_ink_kv44_default(common_params & params) {
+    if (params.sj_kvarn_bits_k != 0 || params.sj_kvarn_bits_v != 0 || params.model.path.empty() ||
+            params.cache_type_k != GGML_TYPE_F16 || params.cache_type_v != GGML_TYPE_F16 ||
+            params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED) {
+        return;
+    }
+    const char * e = getenv("LLAMA_INK_KV44");
+    if (e && atoi(e) == 0) {
+        return;
+    }
+    gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+    gguf_context * g = gguf_init_from_file(params.model.path.c_str(), gp);
+    if (!g) {
+        return;
+    }
+    const int64_t k = gguf_find_key(g, "general.architecture");
+    const std::string arch = k >= 0 && gguf_get_kv_type(g, k) == GGUF_TYPE_STRING ? gguf_get_val_str(g, k) : "";
+    gguf_free(g);
+    if (arch == "inkling2" || arch == "inkling2_loop") {
+        params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 4;
+        LOG_INF("%s: Inkling 2: SJ-KVaRN 4/4 KV cache (default; LLAMA_INK_KV44=0 = F16)\n", __func__);
+    }
+}
+
 void common_models_handler_apply(common_models_handler & handler, common_params & params, common_download_callback * callback) {
     std::vector<common_download_task> tasks;
 
@@ -674,6 +702,10 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
             params.speculative.types = types_gguf;
         }
     }
+    // INKSPEC2: a DSpark drafter inferred from a sidecar or the draft GGUF gets the same mb + adaptive default as an
+    // explicit --spec-type (both calls are idempotent)
+    common_speculative_apply_mtp_sampling_default(params);
+    common_speculative_apply_dspark_default(params);
 
     // when a sidecar type is requested, the draft repo resolves to its sidecar instead of a full model
     const bool spec_sidecar_found = !plan_spec.mtp.local_path.empty() ||
@@ -816,6 +848,8 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
             task.on_done();
         }
     }
+
+    common_ink_kv44_default(params);
 }
 
 //
@@ -925,7 +959,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
         const std::string card_key = string_ends_with(key, "-headless") ? key.substr(0, key.size() - 9) : key;
         if (key == "--preset" || card_key == "24dense" || card_key == "12dense" ||
-            card_key == "10dense" || card_key == "8dense") {
+            card_key == "10dense" || card_key == "8dense" ||
+            card_key == "24ink" || card_key == "12ink" || card_key == "10ink" || card_key == "8ink") {
             if (++card_selectors > 1) {
                 throw std::invalid_argument("select only one card preset");
             }
@@ -970,7 +1005,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 !is_explicit("--sjkvarn-body-type");
         for (const auto & kv : card.options) {
             if (ctx_arg.ex == LLAMA_EXAMPLE_CLI &&
-                (kv.first == "--kv-unified" || kv.first == "--cache-ram" || kv.first == "--no-cache-disk")) {
+                (kv.first == "--kv-unified" || kv.first == "--cache-ram" || kv.first == "--no-cache-disk" ||
+                 kv.first == "--warm-prefill")) {
                 continue;
             }
             if (!params.card_preset_kv_default && (kv.first == "--cache-type-k" || kv.first == "--cache-type-v" ||
@@ -1105,6 +1141,57 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             return found != arg_to_options.end() &&
                 (explicit_options.count(found->second.first) || found->second.first->has_value_from_env());
         };
+        // fork (INKSMALL2): a card preset names its drafter "@model/<file>" (beside the model). Missing file: no drafter.
+        const bool spec_off = explicit_or_env("--spec-type") && params.speculative.types.size() == 1 &&
+            params.speculative.types[0] == COMMON_SPECULATIVE_TYPE_NONE;
+        // fork (INKSMALL2): the *ink presets keep the drafter only where it measured faster: its ~1.4 GB of VRAM comes out
+        // of the expert cache, which costs more than drafting gains on 8/10 GB (see common/preset.cpp)
+        // 24ink keeps the model on the GPU, so its drafter stays on unless --card-drafter off
+        const bool ink24 = params.card_preset == "24ink";
+        const bool ink_card = string_ends_with(params.card_preset, "ink");
+        if (ink_card && (ink24 ? params.card_drafter == "off" : params.card_drafter != "on")) {
+            if (params.speculative.draft.mparams.path.compare(0, 7, "@model/") == 0) {
+                LOG_INF("card preset %s: drafter off (%s; --card-drafter on forces it)\n", params.card_preset.c_str(),
+                        params.card_drafter == "off" ? "--card-drafter off" : "it measured slower at 100K depth on 8/10/12 GB: its VRAM comes out of the expert cache");
+                params.speculative.draft.mparams.path.clear();
+                params.speculative.draft.mparams.hf_file.clear();
+                if (!explicit_or_env("--spec-type")) {
+                    params.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE };
+                }
+            } else if (params.speculative.has_dft() && !ink24) {
+                LOG_WRN("card preset %s: --model-draft given; on this card size the drafter measured slower (its VRAM comes "
+                        "out of the expert cache), kept because you asked for it\n", params.card_preset.c_str());
+            }
+        }
+        if (params.speculative.draft.mparams.path.compare(0, 7, "@model/") == 0) {
+            const std::string file = params.model.path.empty() ? std::string() :
+                (std::filesystem::path(params.model.path).parent_path() / params.speculative.draft.mparams.path.substr(7)).string();
+            std::error_code ec;
+            if (spec_off) {
+                params.speculative.draft.mparams.path.clear(); // --spec-type none: no drafter, no drafter reserve
+                params.speculative.draft.mparams.hf_file.clear();
+            } else if (file.empty()) {
+                LOG_WRN("card preset %s: model given without a local path (-hf/-mu), drafter not resolved, speculative "
+                        "decoding off; pass --model-draft <file> to use it\n", params.card_preset.c_str());
+                params.speculative.draft.mparams.path.clear();
+                params.speculative.draft.mparams.hf_file.clear();
+                if (!explicit_or_env("--spec-type")) {
+                    params.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE };
+                }
+            } else if (std::filesystem::is_regular_file(file, ec)) {
+                params.speculative.draft.mparams.path    = file;
+                params.speculative.draft.mparams.hf_file = file;
+                LOG_INF("card preset %s: drafter %s\n", params.card_preset.c_str(), file.c_str());
+            } else {
+                LOG_WRN("card preset %s: drafter %s not found beside the model, speculative decoding off "
+                        "(download it with the release or pass --model-draft)\n", params.card_preset.c_str(), file.c_str());
+                params.speculative.draft.mparams.path.clear();
+                params.speculative.draft.mparams.hf_file.clear();
+                if (!explicit_or_env("--spec-type")) {
+                    params.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE };
+                }
+            }
+        }
         const bool adaptive_mtp = std::find(params.speculative.types.begin(), params.speculative.types.end(),
                 COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) != params.speculative.types.end();
         if (adaptive_mtp && explicit_or_env("--spec-draft-n-max") && !explicit_or_env("--spec-draft-n-min-adaptive")) {
@@ -1156,7 +1243,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     }
 
     if (!params.card_preset.empty() && params.card_preset != "24dense" && params.n_parallel != 1) {
-        throw std::invalid_argument("small-card presets require --parallel 1; multi-user support is planned");
+        throw std::invalid_argument(params.card_preset == "24ink" ? "24ink is one slot (--parallel 1); for several users drop the preset and pass -np N --kv-unified -b 1024 -ub 1024"
+                                                                   : "small-card presets require --parallel 1; multi-user support is planned");
     }
 
     if (params.moe_cache.mode == COMMON_MOE_CACHE_MODE_ON && !params.no_extra_bufts) {
@@ -1583,6 +1671,8 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
             params.speculative.draft.n_max          = 5;
             params.speculative.draft.n_min_adaptive = 3;
         }
+        // INKSPEC2: mb + depth 4 by default with the Inkling DSpark drafter (see spec-defaults.cpp)
+        common_speculative_apply_dspark_default(params);
         if (adaptive_mtp && (params.speculative.draft.n_min_adaptive < 1 || params.speculative.draft.n_min_adaptive > params.speculative.draft.n_max)) {
             throw std::invalid_argument("error: --spec-draft-n-min-adaptive must be in [1, --spec-draft-n-max]");
         }
@@ -2100,7 +2190,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--cache-disk-limit"}, "N",
         string_format("size limit of the prompt-cache disk tier in MiB; the oldest-written entries are deleted first, "
-            "and writes are skipped while the filesystem has less than max(10%%, 8 GiB) free "
+            "and writes are skipped while the filesystem has less than 5%% of it (8-32 GiB) free "
             "(default: %d, -1 = no limit, the free-space guard still applies, 0 = disable the disk tier)", params.cache_disk_mib),
         [](common_params & params, int value) {
             if (value < -1) {
@@ -2113,7 +2203,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--cache-disk-min-free"}, "N",
         "free space the prompt-cache disk tier leaves on its filesystem; writes are skipped (with a warning, and "
         "counted in /metrics) below it. N = MiB, NG = GiB, N% = percent of the filesystem "
-        "(default: -1 = max(10% of the filesystem, 8 GiB))",
+        "(default: -1 = 5% of the filesystem, at least 8 GiB and at most 32 GiB)",
         [](common_params & params, const std::string & value) {
             const auto bad = []() {
                 return std::invalid_argument("cache-disk-min-free must be -1, a size in MiB, NG (GiB) or N% (0-100)");
@@ -3605,12 +3695,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_MOE_SKIP_RANK_FLOOR"));
     add_opt(common_arg(
         {"--moe-cache-mib"}, "N",
-        "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",
+        "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: auto-size from free VRAM on one GPU, LLAMA_MOE_CACHE_AUTO=0 = off; 0 = off)",
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("invalid value");
             }
-            params.moe_cache_size = (size_t) value*1024*1024;
+            params.moe_cache_size = value == 0 ? SIZE_MAX : (size_t) value*1024*1024; // fork (INKSMALL2): explicit 0 = off, not auto
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
     add_opt(common_arg(
@@ -5263,6 +5353,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_COPY_TAIL"));
 
     add_opt(common_arg(
+        {"--spec-copy-first"}, "N",
+        string_format("copy-first: when the last tokens repeat earlier text of the request, verify up to N tokens read "
+            "from there instead of the drafter's block (DFlash/DSpark drafters; the span starts small and doubles per "
+            "full accept). 0 = off, max %d, default: auto = 32 with a DSpark drafter and one slot; "
+            "LLAMA_SPEC_COPY_FIRST=N overrides auto (0 = kill switch)",
+            (int) common_speculative_copy_params::FIRST_MAX),
+        [](common_params & params, int value) {
+            if (value < 0 || value > common_speculative_copy_params::FIRST_MAX) {
+                throw std::invalid_argument(string_format("error: --spec-copy-first must be in [0, %d]",
+                    (int) common_speculative_copy_params::FIRST_MAX));
+            }
+            params.speculative.copy_first = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}));
+
+    add_opt(common_arg(
         {"--spec-copy-rs"},
         "copy mode: keep one recurrent-state snapshot per tail token, so a wide round rolls back in place "
         "instead of restoring a checkpoint (more VRAM on hybrid models; default: off)",
@@ -5474,8 +5580,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--spec-mb-mtp"},
         {"--no-spec-mb-mtp"},
-        "mb-MTP (mode-biased MTP) on by default with MTP; --no-spec-mb-mtp for exact sampling. Keep a rejected draft if p(draft) >= p(residual replacement), excluding EOG and stop tokens; "
-        "--no-spec-mb-mtp keeps exact (lossless) acceptance (default: on with --spec-type draft-mtp or draft-mtp-adaptive, otherwise off); with no depth flags it drafts at adaptive depth 3-5",
+        "mb-MTP (mode-biased MTP) on by default with MTP or DSpark drafting; --no-spec-mb-mtp for exact sampling. Keep a rejected draft if p(draft) >= p(residual replacement), excluding EOG and stop tokens; "
+        "--no-spec-mb-mtp keeps exact (lossless) acceptance (default: on with --spec-type draft-mtp, draft-mtp-adaptive or draft-dspark, otherwise off); with no depth flags MTP drafts at adaptive depth 3-5 and the Inkling DSpark drafter at depth 4 (LLAMA_DSPARK_MB_DEPTH=0 keeps --spec-draft-n-max)",
         [](common_params & params, bool value) {
             params.sampling.spec_lossy = value;
             params.sampling.spec_lossy_explicit = true;
@@ -5878,8 +5984,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
 
     add_opt(common_arg(
-        {"--preset"}, "24dense|12dense|10dense|8dense",
-        "dense 27B card profile; append headless or -headless for a 500 MiB margin (default: 1024; 8dense: always 500); explicit flags override",
+        {"--preset"}, "24dense|12dense|10dense|8dense|24ink|12ink|10ink|8ink",
+        "card profile: *dense = 27B dense, *ink = Inkling 2 Mini (8/10/12ink: experts in RAM, auto-sized VRAM expert cache, "
+        "4/4 KV, drafter off unless --card-drafter on; 24ink: whole model on the GPU, 262K, DSpark drafter if "
+        "Inkling-2-Mini-DSpark-Q8_0-fold.gguf is beside the model); append headless or "
+        "-headless for a 500 MiB margin (default: 1024; 8dense: always 500); explicit flags override",
         [](common_params & params, const std::string & value) {
             params.card_preset = common_card_preset_get(value).name;
         }
@@ -5895,6 +6004,30 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg({"8dense", "8dense-headless"}, "alias for --preset 8dense (one slot)",
         [](common_params & params) { params.card_preset = "8dense"; }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--card-drafter"}, "auto|on|off",
+        "*ink card presets: speculative DSpark drafter (default: auto = off: at 100K depth its ~1.4 GB of VRAM costs more "
+        "expert cache than drafting gains on 8/10/12 GB; on = use it, e.g. for short-context 12 GB use, where it is +10-12%; "
+        "24ink: auto = on, off drops it)",
+        [](common_params & params, const std::string & value) {
+            if (value != "auto" && value != "on" && value != "off") {
+                throw std::invalid_argument("expected auto, on or off");
+            }
+            params.card_drafter = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_CARD_DRAFTER"));
+    add_opt(common_arg({"24ink", "24ink-headless"}, "alias for --preset 24ink (Inkling 2 Mini, 24 GB card, one slot, DSpark drafter)",
+        [](common_params & params) { params.card_preset = "24ink"; }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg({"12ink", "12ink-headless"}, "alias for --preset 12ink (Inkling 2 Mini, 12 GB card, one slot)",
+        [](common_params & params) { params.card_preset = "12ink"; }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg({"10ink", "10ink-headless"}, "alias for --preset 10ink (Inkling 2 Mini, 10 GB card, one slot)",
+        [](common_params & params) { params.card_preset = "10ink"; }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg({"8ink", "8ink-headless"}, "alias for --preset 8ink (Inkling 2 Mini, 8 GB card, one slot)",
+        [](common_params & params) { params.card_preset = "8ink"; }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
 
     add_opt(common_arg(

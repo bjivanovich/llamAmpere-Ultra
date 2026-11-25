@@ -1,8 +1,13 @@
 // AI+ unit types (AITk_U) CUDA backend entry: reference and fast-path matmul dispatch.
 #include "ai4-mm.cuh"
+#include "inksituq.cuh"
 #include "ai4.cuh"
+#include "inkpreq.cuh"
 #include "ai4-kern.cuh"
 #include "ai4-ampere.cuh"
+#include "ai4-turbo.cuh"
+#include "ai4-exp-turbo.cuh"
+#include "ai4-decode-fast.cuh"
 #include "magic2-v2.cuh"
 #include "aif25-mmq.cuh"
 #include "../ggml-aif25.h"
@@ -39,7 +44,10 @@
 //   GGML_CUDA_AI4_MMV_MINB=2|4|6|8  launch_bounds min blocks of that kernel (default 6).
 //                             8 warps with min blocks 8 does not fit sm_86 and uses 4 and 6.
 //                             Stages 3/4 and XSMEM ignore both and keep 4 warps.
-//   GGML_CUDA_AI4_AMPERE_MMV=1   rate-4 width 9-32 family on sm_80/sm_86 (default off)
+//   GGML_CUDA_AI4_AMPERE_MMV=1   rate-4 width 9-32 family on sm_80/sm_86 for dense AIT4_U (default off; =0 also turns
+//                             off the MUL_MAT_ID default below)
+//   GGML_CUDA_AI4_AMPERE_MMV_ID=0  kill switch: AIT4_U MUL_MAT_ID (experts) at 9-32 tokens back to the grouped table path
+//                             (default on, sm_80/sm_86; AIPLUSBENCH e2e gate, 4-user DSpark verify)
 //   GGML_CUDA_AI4_AMPERE_MMV_MIN_N/MAX_N   inclusive per-card tuning range within 1-64 (defaults 9/32)
 //   GGML_CUDA_AI4_AMPERE_GEMM    retired; keeps baseline prefill after measured regressions
 //   GGML_CUDA_AI4_PREFILL_V2=1  experimental rate-4 decode-once dense prefill, N >= 512 (default off)
@@ -121,6 +129,15 @@ static bool ai4_ampere_mmv(int n) {
         }
         return r;
     }();
+    return v && range.contains(n);
+}
+// MUL_MAT_ID (experts): default on in the same 9..32 range; GGML_CUDA_AI4_AMPERE_MMV_ID=0, or an explicit
+// GGML_CUDA_AI4_AMPERE_MMV=0, restores the grouped table path
+static bool ai4_ampere_mmv_id(int n) {
+    static const bool v = ai4_env_int("GGML_CUDA_AI4_AMPERE_MMV_ID", nullptr, 1) != 0 &&
+                          ai4_env_int("GGML_CUDA_AI4_AMPERE_MMV", nullptr, 1) != 0;
+    static const rpb_ai4_ampere_range range =
+        rpb_ai4_ampere_resolve(getenv("GGML_CUDA_AI4_AMPERE_MMV_MIN_N"), getenv("GGML_CUDA_AI4_AMPERE_MMV_MAX_N"));
     return v && range.contains(n);
 }
 static bool ai4_prefill_v2() {
@@ -260,6 +277,17 @@ static void ai4_ampere_width(const uint8_t * W, const int8_t * q, const float * 
     }
 }
 
+// AI+ Turbo v3 gemm_s8_lowreg (ID=true: 128 regs, 2 CTAs/SM, bitwise = rc ai23 ID GEMM) for AIT4_U expert prefill,
+// GGML_CUDA_AI4_LOWREG_ID_MIN_N (64) <= n_tok <= GGML_CUDA_AI4_LOWREG_ID_MAX_N (1024). Kill switch GGML_CUDA_AI4_LOWREG_ID=0. Needs 64-route tiles (forces bn 64).
+static bool ai4_lowreg_id(int n_tok) {
+    static const bool v = ai4_env_int("GGML_CUDA_AI4_LOWREG_ID", nullptr, 1) != 0;
+    static const int mn = ai4_env_int("GGML_CUDA_AI4_LOWREG_ID_MIN_N", nullptr, 64);
+    // in-graph Taichi 3090 (tail_skip on), Inkling gate_up+down per visit: N=512 1481.8 -> 1057.6 us (-28.6%),
+    // N=2048 2874.0 -> 2845.2 (-1.0%), N=4096 5325.1 -> 5505.3 (+3.4%); end-to-end 3090 Ti ub 2048 = tie (+0.2% / -0.3%),
+    // ub 1024 +1.13%: cap 1024 (never slower by default; UBDEFAULT Inkling ceiling is 1024)
+    static const int mx = ai4_env_int("GGML_CUDA_AI4_LOWREG_ID_MAX_N", nullptr, 1024);
+    return v && n_tok >= mn && n_tok <= mx;
+}
 static int ai4_bn128_min() {
     static const int v = ai4_env_int("GGML_CUDA_AI4_BN128_MIN", nullptr, 512);
     return v;
@@ -480,7 +508,7 @@ static bool ai4_spw_enabled(int M, int K, const ai4k::idmap & idm, int max_tiles
 
 // fork AIPFIX D7 (defined after moe_mixed_group): cached AI+ experts, routes of one expert share a weight read
 template <int LAY, int XSH, int KT>
-static bool ai4_table_grouped_try(const int8_t * q, const float * s, float * Y, int M, int K, cudaStream_t stream,
+static bool ai4_table_grouped_try(const uint8_t * W, const int8_t * q, const float * s, float * Y, int M, int K, cudaStream_t stream,
                                   const ai4k::idmap & idm, int max_tiles);
 
 // fork: each warp owns 16 rows and scans K without a cross-warp sum.
@@ -493,7 +521,7 @@ static bool ai4_spw_try(const uint8_t * W, const int8_t * q, const float * s, fl
         if (!ai4_spw_enabled(M, K, idm, max_tiles)) {
             return false;
         }
-        if (ai4_table_grouped_try<LAY, XSH, KT>(q, s, Y, M, K, stream, idm, max_tiles)) {
+        if (ai4_table_grouped_try<LAY, XSH, KT>(W, q, s, Y, M, K, stream, idm, max_tiles)) {
             return true;
         }
         ai4k::launch_mmvr<LAY, XSH, ID, KT, 2, 4, 6, true, false, 1, 1, false, true>(W, q, s, Y, M, M, 1, K, stream, idm, max_tiles);
@@ -915,17 +943,117 @@ static void ai2p_mm_kernels(const uint8_t * W, const int8_t * q, const float * s
     }
 }
 
+// [KAIFUSE R1] Shared AI+ activation prep. Every dense AI+ / AIF matmul rotates and int8-quantizes its activation
+// (ai4_quantize_x) before the weight kernel, and the matmuls of one input group (GDN qkv + z, attention q/k/v, FFN
+// gate + up) quantized the same activation once each. The prep of (src1, layout) is kept for the rest of the graph eval
+// in a persistent buffer (ai_prep_cache in common.cuh, the q8_cache discipline), so the group runs one prep. A hit
+// returns the bytes the skipped launch would have written: the weight kernels see identical inputs, so the output is
+// bit-identical. LLAMA_KAIFUSE=0 (or GGML_CUDA_AI_PREP_CACHE=0) is the kill switch.
+enum ai4_prep_variant { AI4_PREP_PLAIN = 0, AI4_PREP_SWAP8 = 1, AI4_PREP_XPERM = 2, AI4_PREP_LINEAR = 3 };
+
+static bool ai4_prep_cache_on() {
+    static const bool v = ai4_env_int("LLAMA_KAIFUSE", nullptr, 1) != 0 && ai4_env_int("GGML_CUDA_AI_PREP_CACHE", nullptr, 1) != 0;
+    return v;
+}
+
+static void ai4_quantize_variant(int variant, const float * X, int64_t N, int K, int xsh, int8_t * q, float * s, cudaStream_t stream) {
+    switch (variant) {
+        case AI4_PREP_SWAP8:  ai4_quantize_x<true>(X, N, K, xsh, q, s, stream); break;
+        case AI4_PREP_XPERM:  ai4_quantize_x<false, true>(X, N, K, xsh, q, s, stream); break;
+        case AI4_PREP_LINEAR: ai4_quantize_x<false, false, true>(X, N, K, xsh, q, s, stream); break;
+        default:              ai4_quantize_x(X, N, K, xsh, q, s, stream); break;
+    }
+}
+
+// Activation prep of X [N rows of K] for one AI+ matmul. key: the graph src1 tensor X belongs to (nullptr = not
+// cacheable: a 65535-row piece of a longer batch, or a temporary tensor such as a MUL_MAT_ID expert slice on the stack,
+// whose address and data pointer may repeat with other contents). Returns the prep in q / s: the cached buffer, or the pool buffers qa / sa
+// (allocated here) after a fresh launch.
+// per-entry buffer: decode and MTP verify widths (N <= 8) at every K of the 27B fit easily (8 x 17,408 x 1 B + scales);
+// larger preps (prefill ubatches) keep their own pool buffers. 3 entries = 768 KiB per device, allocated on first use.
+static constexpr size_t AI4_PREP_CACHE_BYTES = 256u << 10;
+
+static void ai4_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * key, const float * X, int64_t N, int K, int xsh,
+                     int variant, ggml_cuda_pool_alloc<int8_t> & qa, ggml_cuda_pool_alloc<float> & sa,
+                     int8_t * & q, float * & s) {
+    cudaStream_t stream = ctx.stream();
+    const size_t ns     = (size_t) N*(K >> (7 + xsh));
+    const size_t q_off  = GGML_PAD(ns*sizeof(float), 256);
+    const size_t bytes  = q_off + (size_t) N*K;
+    const int    layout = xsh | variant << 1;
+    auto & pc = ctx.ai_prep_cache;
+    // main stream only (a sibling stream could read the buffer with no ordering), never inside a borrowed scratch plan
+    const bool cacheable = key != nullptr && ai4_prep_cache_on() && !ctx.scratch_borrowed && ctx.curr_stream_no == 0 &&
+                           bytes <= AI4_PREP_CACHE_BYTES && key->data == (const void *) X;
+    if (cacheable) {
+        ggml_backend_cuda_context::ai_prep_entry * e = nullptr;
+        for (auto & c : pc.entries) {
+            if (c.epoch == ctx.graph_epoch && c.src1 == key && c.data == key->data && c.n_rows == N && c.k == K &&
+                    c.layout == layout && c.dev == ctx.device) {
+                e = &c;
+                break;
+            }
+        }
+        if (e != nullptr) {
+            e->last_use = ++pc.tick;
+            ctx.fusion_stats.ai_prep_hits++;
+        } else {
+            // an entry from an older graph eval first, else the least recently used one
+            e = &pc.entries[0];
+            for (auto & c : pc.entries) {
+                if (c.epoch != ctx.graph_epoch) {
+                    e = &c;
+                    break;
+                }
+                if (c.last_use < e->last_use) {
+                    e = &c;
+                }
+            }
+            if (e->ptr == nullptr) {
+                // one fixed-size buffer per entry, allocated on first use and freed only at teardown: a captured CUDA
+                // graph may still replay kernels that use it (see q8_cache). Fixed size, so it never has to grow.
+                CUDA_CHECK(ggml_cuda_device_malloc((void **) &e->ptr, AI4_PREP_CACHE_BYTES, ctx.device));
+                e->cap = AI4_PREP_CACHE_BYTES;
+                e->dev = ctx.device;
+            }
+            e->src1     = key;
+            e->data     = key->data;
+            e->epoch    = ctx.graph_epoch;
+            e->n_rows   = N;
+            e->k        = K;
+            e->layout   = layout;
+            e->last_use = ++pc.tick;
+            ai4_quantize_variant(variant, X, N, K, xsh, (int8_t *) (e->ptr + q_off), (float *) e->ptr, stream);
+            ctx.fusion_stats.ai_prep_runs++;
+        }
+        s = (float *) e->ptr;
+        q = (int8_t *) (e->ptr + q_off);
+        return;
+    }
+    qa.alloc((size_t) N*K);
+    sa.alloc(ns);
+    ai4_quantize_variant(variant, X, N, K, xsh, qa.get(), sa.get(), stream);
+    ctx.fusion_stats.ai_prep_runs++;
+    q = qa.get();
+    s = sa.get();
+}
+
 // W4A8 fast path: rotate+quantize the activations, then the AI+ decode-to-IMMA kernels
 static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const uint8_t * W, const float * X, float * Y,
-                            int M, int N, int K) {
+                            int M, int N, int K, const ggml_tensor * key = nullptr) {
     cudaStream_t stream = ctx.stream();
     const int xsh = K % 256 == 0 ? 1 : 0;
-    ggml_cuda_pool_alloc<int8_t> q(ctx.pool(), (size_t) N*K);
-    ggml_cuda_pool_alloc<float>  s(ctx.pool(), (size_t) N*(K >> (7 + xsh)));
+    ggml_cuda_pool_alloc<int8_t> qa(ctx.pool());
+    ggml_cuda_pool_alloc<float>  sa(ctx.pool());
+    int8_t * xq_p = nullptr;   // the prep (cached or in qa / sa); the weight kernels only read it
+    float  * xs_p = nullptr;
     if (t == GGML_TYPE_AIT2P_U) {
-        ai4_quantize_x(X, N, K, xsh, q.get(), s.get(), stream);
-        if (xsh) { ai2p_mm_kernels<1>(W, q.get(), s.get(), Y, M, N, K, stream); }
-        else     { ai2p_mm_kernels<0>(W, q.get(), s.get(), Y, M, N, K, stream); }
+        ai4_prep(ctx, key, X, N, K, xsh, AI4_PREP_PLAIN, qa, sa, xq_p, xs_p);
+        if (N <= 8 && ggml_cuda_ai4_decode_fast_unit_try(ctx, t, W, 0, nullptr, xq_p, xs_p, Y, M, N, K, 1, 1, 1, xsh, false)) {
+            return;
+        }
+        if (xsh) { ai2p_mm_kernels<1>(W, xq_p, xs_p, Y, M, N, K, stream); }
+        else     { ai2p_mm_kernels<0>(W, xq_p, xs_p, Y, M, N, K, stream); }
         return;
     }
     const ai23_dense_policy policy = ai23_dense_config(M, N, K, ai4_ampere_sms(ctx), ggml_ai4_rate(t));
@@ -938,9 +1066,7 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
                        (tile == 18 || tile == 19 || tile == 21 || (!tile && narrow >= 3 && (K == 5120 || K == 17408) && ai4_ampere_sms(ctx)));
     const bool xperm = ggml_ai4_rate(t) == 2 && N > 8 && N <= 64 && whole &&
                        ai4_env_int("GGML_CUDA_AI23_XPERM", nullptr, 0);
-    if (swap8) { ai4_quantize_x<true>(X, N, K, xsh, q.get(), s.get(), stream); }
-    else if (xperm) { ai4_quantize_x<false, true>(X, N, K, xsh, q.get(), s.get(), stream); }
-    else { ai4_quantize_x(X, N, K, xsh, q.get(), s.get(), stream); }
+    ai4_prep(ctx, key, X, N, K, xsh, swap8 ? AI4_PREP_SWAP8 : xperm ? AI4_PREP_XPERM : AI4_PREP_PLAIN, qa, sa, xq_p, xs_p);
     const int rate = ggml_ai4_rate(t);
     static const int small_splits = ai4_env_int("GGML_CUDA_AI23_SMALL_SPLIT", nullptr, 0);
     // This optional launch expects a scale header for every 128-column chunk.
@@ -950,12 +1076,12 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
         // All valid two/three-bit layouts use H256 at these fixed K values.
         switch (ai4_lay_of(t)) {
             case ai4k::LAY_AIT2_U:
-                if (K == 5120) ai23_small_split<ai4k::LAY_AIT2_U, 1, 5120>(W, q.get(), s.get(), partial.get(), M, N, K, small_splits, stream);
-                else ai23_small_split<ai4k::LAY_AIT2_U, 1, 17408>(W, q.get(), s.get(), partial.get(), M, N, K, small_splits, stream);
+                if (K == 5120) ai23_small_split<ai4k::LAY_AIT2_U, 1, 5120>(W, xq_p, xs_p, partial.get(), M, N, K, small_splits, stream);
+                else ai23_small_split<ai4k::LAY_AIT2_U, 1, 17408>(W, xq_p, xs_p, partial.get(), M, N, K, small_splits, stream);
                 break;
             case ai4k::LAY_AIT3_U:
-                if (K == 5120) ai23_small_split<ai4k::LAY_AIT3_U, 1, 5120>(W, q.get(), s.get(), partial.get(), M, N, K, small_splits, stream);
-                else ai23_small_split<ai4k::LAY_AIT3_U, 1, 17408>(W, q.get(), s.get(), partial.get(), M, N, K, small_splits, stream);
+                if (K == 5120) ai23_small_split<ai4k::LAY_AIT3_U, 1, 5120>(W, xq_p, xs_p, partial.get(), M, N, K, small_splits, stream);
+                else ai23_small_split<ai4k::LAY_AIT3_U, 1, 17408>(W, xq_p, xs_p, partial.get(), M, N, K, small_splits, stream);
                 break;
             default: GGML_ABORT("invalid small split layout");
         }
@@ -969,8 +1095,8 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
         switch (ai4_lay_of(t)) {
 #define AI23_SPLIT_U(L) \
             case L: \
-                if (xsh) { ai23_split_width<L, 1>(W, q.get(), s.get(), partial.get(), M, N, K, splits, tile, stream); } \
-                else { ai23_split_width<L, 0>(W, q.get(), s.get(), partial.get(), M, N, K, splits, tile, stream); } \
+                if (xsh) { ai23_split_width<L, 1>(W, xq_p, xs_p, partial.get(), M, N, K, splits, tile, stream); } \
+                else { ai23_split_width<L, 0>(W, xq_p, xs_p, partial.get(), M, N, K, splits, tile, stream); } \
                 break;
             AI23_SPLIT_U(ai4k::LAY_AIT2_U)
             AI23_SPLIT_U(ai4k::LAY_AIT3_U)
@@ -988,9 +1114,9 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
         GGML_ASSERT(M > 0 && K > 0 && (size_t) M <= SIZE_MAX / (size_t) K);
         ggml_cuda_pool_alloc<int8_t> decoded(ctx.pool(), (size_t) M*K);
         if (xsh) {
-            ai4k::launch_prefill_v2<ai4k::LAY_AIT4_U, 1>(W, q.get(), s.get(), decoded.get(), Y, M, M, N, K, stream);
+            ai4k::launch_prefill_v2<ai4k::LAY_AIT4_U, 1>(W, xq_p, xs_p, decoded.get(), Y, M, M, N, K, stream);
         } else {
-            ai4k::launch_prefill_v2<ai4k::LAY_AIT4_U, 0>(W, q.get(), s.get(), decoded.get(), Y, M, M, N, K, stream);
+            ai4k::launch_prefill_v2<ai4k::LAY_AIT4_U, 0>(W, xq_p, xs_p, decoded.get(), Y, M, M, N, K, stream);
         }
         return;
     }
@@ -1002,7 +1128,7 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
             !(t == GGML_TYPE_AIT4_U && ai4_ampere_sms(ctx) && ai4_ampere_mmv(N)) && !(ggml_ai4v2_rate(t) && ai4_parw(N))) {
         if (ai4_mmv_cg_on()) {
             switch (ai4_lay_of(t)) {
-#define AI4_CG_U(L) case L: ai4_mmv_cg_width<L>(W, q.get(), s.get(), Y, M, N, K, stream); break;
+#define AI4_CG_U(L) case L: ai4_mmv_cg_width<L>(W, xq_p, xs_p, Y, M, N, K, stream); break;
                 AI4_CG_U(ai4k::LAY_AIT2_U)
                 AI4_CG_U(ai4k::LAY_AIT3_U)
                 AI4_CG_U(ai4k::LAY_AIT2_U2)
@@ -1025,8 +1151,8 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
             float * out = sp > 1 ? partial.alloc((size_t) M*N*sp) : Y;
             switch (lay * 2 + (N <= 16 ? 0 : 1)) {
 #define AI4_MIDT_U(L) \
-                case L * 2:     ai4_midt_u_launch<16, L>(W, q.get(), s.get(), out, M, N, K, sp, stream); break; \
-                case L * 2 + 1: ai4_midt_u_launch<32, L>(W, q.get(), s.get(), out, M, N, K, sp, stream); break;
+                case L * 2:     ai4_midt_u_launch<16, L>(W, xq_p, xs_p, out, M, N, K, sp, stream); break; \
+                case L * 2 + 1: ai4_midt_u_launch<32, L>(W, xq_p, xs_p, out, M, N, K, sp, stream); break;
                 AI4_MIDT_U(ai4k::LAY_AIT4_U)
                 AI4_MIDT_U(ai4k::LAY_AIT4_U2)
                 AI4_MIDT_U(ai4k::LAY_AIT2_U)
@@ -1052,8 +1178,8 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
             if (midt > 1) {
                 out = partial.alloc((size_t) M*N*midt);
             }
-            if (xsh) { ai5_midt_width<1>(W, q.get(), s.get(), out, M, N, K, midt, stream); }
-            else     { ai5_midt_width<0>(W, q.get(), s.get(), out, M, N, K, midt, stream); }
+            if (xsh) { ai5_midt_width<1>(W, xq_p, xs_p, out, M, N, K, midt, stream); }
+            else     { ai5_midt_width<0>(W, xq_p, xs_p, out, M, N, K, midt, stream); }
             if (midt > 1) {
                 ai4k::split_k_reduce<<<((int64_t) M*N + 255)/256, 256, 0, stream>>>(out, Y, (int64_t) M*N, midt);
                 CUDA_CHECK(cudaGetLastError());
@@ -1061,11 +1187,15 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
             return;
         }
     }
+    if (N <= 8 && !swap8 && !xperm &&
+            ggml_cuda_ai4_decode_fast_unit_try(ctx, t, W, 0, nullptr, xq_p, xs_p, Y, M, N, K, 1, 1, 1, xsh, false)) {
+        return;
+    }
     switch (ai4_lay_of(t)) {
 #define AI4_MM_U(L) \
         case L: \
-            if (xsh) { ai4_mm_kernels<L, 1>(W, q.get(), s.get(), Y, M, N, K, stream, ai4_ampere_sms(ctx)); } \
-            else     { ai4_mm_kernels<L, 0>(W, q.get(), s.get(), Y, M, N, K, stream, ai4_ampere_sms(ctx)); } \
+            if (xsh) { ai4_mm_kernels<L, 1>(W, xq_p, xs_p, Y, M, N, K, stream, ai4_ampere_sms(ctx)); } \
+            else     { ai4_mm_kernels<L, 0>(W, xq_p, xs_p, Y, M, N, K, stream, ai4_ampere_sms(ctx)); } \
             break;
         AI4_MM_U(ai4k::LAY_AIT2_U)
         AI4_MM_U(ai4k::LAY_AIT3_U)
@@ -1314,7 +1444,7 @@ void ggml_cuda_mul_mat_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor * 
         for (int64_t t0 = 0; t0 < T; t0 += 65535) {
             const int nt = (int) std::min<int64_t>(65535, T - t0);
             ai4_mul_mat_fast(ctx, src0->type, (const uint8_t *) src0->data, (const float *) src1->data + t0*K,
-                            (float *) dst->data + t0*M, (int) M, nt, (int) K);
+                            (float *) dst->data + t0*M, (int) M, nt, (int) K, T <= 65535 && dst->src[1] == src1 ? src1 : nullptr);
         }
         CUDA_CHECK(cudaGetLastError());
         return;
@@ -1322,6 +1452,97 @@ void ggml_cuda_mul_mat_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor * 
 
     // pre-Ampere, or GGML_CUDA_AI4_REF=1 on a type that has kernels: original-basis reconstruct + SGEMM, same slabs
     ai4_ref_gemm(ctx, src0, (const float *) src1->data, (float *) dst->data, M, T, K, false, true);
+}
+
+// [INKDENSE] GGML_CUDA_AI_MMV_GROUP: dense decode products (N <= 8) of one unit layout and K that share their activations run
+// as one grouped mmv launch with one activation quantize (ai4k::mmv_grp). Taken only where each member alone would run the
+// default mmv kernel (stages 2, register activations, 4 warps x 6 blocks): the outputs are then bitwise equal to the
+// ungrouped launches. Returns false (nothing launched) when any member would take another path.
+static_assert(GGML_CUDA_AI4_GRP_MAX == ai4k::MMV_GRP_MAX, "group size");
+bool ggml_cuda_mul_mat_ai4_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, int n) {
+    if (n < 2 || n > ai4k::MMV_GRP_MAX || !ai4_fast_ok(ctx)) {
+        return false;
+    }
+    const ggml_tensor * src1 = dsts[0]->src[1];
+    const ggml_type t = dsts[0]->src[0]->type;
+    const int64_t K = dsts[0]->src[0]->ne[0];
+    if (t != GGML_TYPE_AIT4_U && t != GGML_TYPE_AIT5_U && t != GGML_TYPE_AIT2_U && t != GGML_TYPE_AIT3_U) {
+        return false;
+    }
+    // decode-fast (default ON) takes every member of a group on Ampere (same N <= 8, M % 16, K % 128 guards):
+    // leave them to the single path so grouped layers get decode-fast too (GGML_CUDA_AI4_DECODE_FAST=0 restores grouping;
+    // GGML_CUDA_AI4_DF_GROUP_BAIL=0 keeps the rc7 grouped launch with decode-fast on elsewhere, for A/B)
+    static const bool df_bail = ai4_env_int("GGML_CUDA_AI4_DF_GROUP_BAIL", nullptr, 1) != 0;
+    if (df_bail && ggml_cuda_ai4_decode_fast_enabled()) {
+        const int cc = ggml_cuda_info().devices[ctx.device].cc;
+        if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE) {
+            return false;
+        }
+    }
+    if (ai4_ref_only_type(t) || ai4_mmv_stages() != 2 || ai4_mmv_xsmem()) {
+        return false;
+    }
+    const rpb_ai4_mmv knobs = ai4_mmv_knobs();
+    if (knobs.warps != rpb_ai4_warps_default || knobs.minb != rpb_ai4_minb_default) {
+        return false;
+    }
+    if ((t == GGML_TYPE_AIT2_U || t == GGML_TYPE_AIT3_U) && ai4_mmvr_on()) {
+        return false;
+    }
+    if (src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) || src1->ne[0] != K || K % 128 != 0 ||
+            ((uintptr_t) src1->data & 15) != 0) {
+        return false;
+    }
+    const int64_t N = src1->ne[1]*src1->ne[2]*src1->ne[3];
+    if (N < 1 || N > 8) {
+        return false;
+    }
+    if (t == GGML_TYPE_AIT4_U && ai4_ampere_sms(ctx) && ai4_ampere_mmv((int) N)) {
+        return false;   // AMPERE_MMV_MIN_N <= 8: the single path takes ai4_ampere_width
+    }
+    static const int small_splits = ai4_env_int("GGML_CUDA_AI23_SMALL_SPLIT", nullptr, 0);
+    if ((t == GGML_TYPE_AIT2_U || t == GGML_TYPE_AIT3_U) && (K == 5120 || K == 17408) && (small_splits == 2 || small_splits == 4)) {
+        return false;   // the single path takes ai23_small_split
+    }
+    ai4k::mmv_group grp = {};
+    grp.n = n;
+    int blocks = 0;
+    for (int j = 0; j < n; ++j) {
+        const ggml_tensor * d = dsts[j];
+        const ggml_tensor * w = d->src[0];
+        if (d->src[1] != src1 || w->type != t || w->ne[0] != K || w->ne[2] != 1 || w->ne[3] != 1 ||
+                !ggml_is_contiguous(w) || !ggml_is_contiguous(d) || d->type != GGML_TYPE_F32 ||
+                w->ne[1] % 16 != 0 || w->ne[1] <= 128 || d->ne[0] != w->ne[1] || ggml_nelements(d) != w->ne[1]*N) {
+            return false;
+        }
+        grp.W[j]  = (const uint8_t *) w->data;
+        grp.Y[j]  = (float *) d->data;
+        grp.M[j]  = (int) w->ne[1];
+        grp.s0[j] = blocks;
+        blocks += (int) (w->ne[1]/16);
+    }
+    grp.s0[n] = blocks;
+    for (int j = n + 1; j <= ai4k::MMV_GRP_MAX; ++j) {
+        grp.s0[j] = blocks;
+    }
+    cudaStream_t stream = ctx.stream();
+    const int xsh = K % 256 == 0 ? 1 : 0;
+    ggml_cuda_pool_alloc<int8_t> q(ctx.pool(), (size_t) N*K);
+    ggml_cuda_pool_alloc<float>  s(ctx.pool(), (size_t) N*(K >> (7 + xsh)));
+    ai4_quantize_x((const float *) src1->data, N, (int) K, xsh, q.get(), s.get(), stream);
+    switch (ai4_lay_of(t)*2 + xsh) {
+#define AI4_GRP(L) \
+        case L*2:     ai4k::launch_mmv_grp<2, 6, true, L, 0>(grp, q.get(), s.get(), (int) N, (int) K, stream); break; \
+        case L*2 + 1: ai4k::launch_mmv_grp<2, 6, true, L, 1>(grp, q.get(), s.get(), (int) N, (int) K, stream); break;
+        AI4_GRP(ai4k::LAY_AIT4_U)
+        AI4_GRP(ai4k::LAY_AIT5_U)
+        AI4_GRP(ai4k::LAY_AIT2_U)
+        AI4_GRP(ai4k::LAY_AIT3_U)
+#undef AI4_GRP
+        default: GGML_ABORT("ai4 mmv group layout");
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
 }
 
 // GGML_CUDA_AI4_MMVID_PAIRS = P > 0: MUL_MAT_ID also takes the mmv-ID kernel (tiles of <= 8 pairs) past n_tok = 8 while the
@@ -1419,6 +1640,18 @@ static void ai23_launch_id_gemm(const uint8_t * W, const int8_t * q, const float
     }
     if constexpr (ai4k::lay_rate<LAY>() == 2 || ai4k::lay_rate<LAY>() == 3) {
         ai23_launch_id_shape<BN, 3, LAY, XSH>(W, q, s, Y, M, K, stream, idm, max_tiles);
+    } else if constexpr (ai4k::lay_rate<LAY>() == 4 && BN >= 64) {
+        // INKPF3: opt-in rate-4 (AIT4_U) expert prefill shapes for a perf sweep; unset = the default launch below
+        static const int s4 = ai4_env_int("GGML_CUDA_AI4_ID_SHAPE", nullptr, 0);   // 0 default, 1 slabs4, 2 stages2, 3 both
+        if (s4 == 1) {
+            ai23_launch_gemm<BN, 3, 4, LAY, XSH, true, 1, 4>(W, q, s, Y, M, M, 0, K, stream, idm, max_tiles);
+        } else if (s4 == 2) {
+            ai23_launch_gemm<BN, 2, 4, LAY, XSH, true>(W, q, s, Y, M, M, 0, K, stream, idm, max_tiles);
+        } else if (s4 == 3) {
+            ai23_launch_gemm<BN, 2, 4, LAY, XSH, true, 1, 4>(W, q, s, Y, M, M, 0, K, stream, idm, max_tiles);
+        } else {
+            ai23_launch_gemm<BN, 3, 4, LAY, XSH, true>(W, q, s, Y, M, M, 0, K, stream, idm, max_tiles);
+        }
     } else {
         ai23_launch_gemm<BN, 3, 4, LAY, XSH, true>(W, q, s, Y, M, M, 0, K, stream, idm, max_tiles);
     }
@@ -1428,7 +1661,7 @@ template <int LAY, int XSH>
 static void ai4_mm_id_kernels(const uint8_t * W, const int8_t * q, const float * s, float * Y, int M, int K, int n_tok,
                               int n_expert, int64_t n_pairs, const ai4k::idmap & idm, int bn, int max_tiles, cudaStream_t stream, int sms) {
     if constexpr (LAY == ai4k::LAY_AIT4_U) {
-        if (sms && ai4_ampere_mmv(n_tok)) {
+        if (sms && ai4_ampere_mmv_id(n_tok)) {
             ai4_ampere_width<LAY, XSH, true>(W, q, s, Y, M, 0, K, bn, sms, stream, idm, max_tiles);
             return;
         }
@@ -1457,6 +1690,12 @@ static void ai4_mm_id_kernels(const uint8_t * W, const int8_t * q, const float *
     } else if (bn == 128) {
         ai23_launch_id_gemm<128, LAY, XSH>(W, q, s, Y, M, K, stream, idm, max_tiles);
     } else {
+        if constexpr (LAY == ai4k::LAY_AIT4_U) {
+            if (sms && ai4_lowreg_id(n_tok)) {
+                ai4_turbo::launch_gemm_s8_lowreg<LAY, XSH, true>(W, q, s, Y, M, M, 0, K, stream, idm, max_tiles, sms);
+                return;
+            }
+        }
         ai23_launch_id_gemm<64, LAY, XSH>(W, q, s, Y, M, K, stream, idm, max_tiles);
     }
 }
@@ -1530,7 +1769,7 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int rate = ggml_ai4_rate(src0->type);
     const int sms = ai4_ampere_sms(ctx);
     // The Ampere kernel consumes grouped routing, including when sparse IDs qualify for direct routing.
-    const bool ampere_grouped = sms && src0->type == GGML_TYPE_AIT4_U && ai4_ampere_mmv(n_tok);
+    const bool ampere_grouped = sms && src0->type == GGML_TYPE_AIT4_U && ai4_ampere_mmv_id(n_tok);
     static const int aikern_direct_max = ai4_env_int("GGML_CUDA_AIKERN_DIRECT", nullptr, 64);
     const bool aikern_direct = !ampere_grouped && ai4_aikern() && rate >= 2 && rate <= 4 && (rate == 4 || ai4_mmvr_on_id());
     const bool direct = aikern_direct ?
@@ -1541,9 +1780,40 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
     const bool direct_zero = direct && verify_compact && !y_into;
     const bool fused = direct && fused_x && n_tok == 1;
     const int xsh = K % 256 == 0 ? 1 : 0;
-    ggml_cuda_pool_alloc<int8_t> q(ctx.pool(), (size_t) n_rows*K);
-    ggml_cuda_pool_alloc<float>  s(ctx.pool(), (size_t) n_rows*(K >> (7 + xsh)));
-    if (!fused) ai4_quantize_x((const float *) src1->data, n_rows, K, xsh, q.get(), s.get(), stream);
+    // [INKSITUQ] the SITU producer already wrote this activation in quantize_act128's layout (one-shot, inksituq.cu)
+    const int8_t * pre_q = nullptr;
+    const float  * pre_s = nullptr;
+    bool pre = !fused && xsh == 0 && ggml_cuda_ink_situq_take(ctx, dst, n_rows, K, &pre_q, &pre_s);
+    // [INKGLUE MIXQ] or by the depth-mix + norm producer (inkpreq.cu): same bytes, no launch
+    if (!fused && !pre && ctx.curr_stream_no == 0) {
+        pre = ggml_cuda_ink_ai4_preq_take(dst, src1->data, n_rows, K, xsh, &pre_q, &pre_s);
+    }
+    ggml_cuda_pool_alloc<int8_t> q_buf(ctx.pool());
+    ggml_cuda_pool_alloc<float>  s_buf(ctx.pool());
+    if (!pre) {
+        q_buf.alloc((size_t) n_rows*K);
+        s_buf.alloc((size_t) n_rows*(K >> (7 + xsh)));
+        if (!fused) ai4_quantize_x((const float *) src1->data, n_rows, K, xsh, q_buf.get(), s_buf.get(), stream);
+    }
+    const int8_t * const xq = pre ? pre_q : q_buf.get();
+    const float  * const xs = pre ? pre_s : s_buf.get();
+
+    // [INK200 T1] Ampere SM 8.0+ SpecDecode grouped expert turbo (M = 2..32; M = 1 stays untouched on mmvr).
+    // M = 2..8 (n_pairs <= 64): zero-ids_helper direct-grouped Split-K; M = 9..32: zero-static-SMEM grouped Split-K
+    // with per-visit ids_helper cache shared across gate_up & down. Kill switch: GGML_CUDA_AI4_EXP_TURBO=0.
+    if (!ampere_grouped && !fused && sms &&
+            ggml_cuda_ai4_exp_turbo_try(ctx, src0, ids, xq, xs, y_out, M, K, n_tok, n_used, ne11,
+                                        n_expert, xsh, y_into != nullptr, ai4_id_skip_on())) {
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    // AI+ decode-fast (6-rate, N <= 8) for what T1 declines: N == 1, AIT5_U/AIT2P_U at N 2..8, everything when EXP_TURBO=0.
+    // It rejects n_pairs > 64 and non-Ampere itself. Kill switch GGML_CUDA_AI4_DECODE_FAST=0.
+    if (!fused && n_tok <= 8 && ggml_cuda_ai4_decode_fast_unit_try(
+            ctx, src0->type, (const uint8_t *) src0->data, (int64_t) src0->nb[2], ids,
+            xq, xs, y_out, M, n_tok, K, n_used, ne11, n_expert, xsh, y_into != nullptr)) {
+        return;
+    }
 
     // mmv-ID (n_tok <= 8) takes tiles of MMV_ID_BN pairs, so an expert repeated within a token still fits
     int bn = ai4_mmvid_route(n_tok, n_used, n_expert, ggml_ai4_rate(src0->type)) ? ai4k::MMV_ID_BN : (n_tok >= ai4_bn128_min() ? 128 : 64);
@@ -1575,6 +1845,8 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     if (ampere_grouped) {
         bn = ai4_ampere_bn(n_tok);
+    } else if (sms && src0->type == GGML_TYPE_AIT4_U && bn != ai4k::MMV_ID_BN && !direct && ai4_lowreg_id(n_tok)) {
+        bn = 64;   // gemm_s8_lowreg consumes 64-route tiles
     }
     static const bool tight_grid = ai4_env_int("GGML_CUDA_AI23_ID_TIGHT_GRID", nullptr, 0) != 0;
     const bool tight = tight_grid && (rate == 2 || rate == 3) && bn != ai4k::MMV_ID_BN;
@@ -1607,14 +1879,16 @@ void ggml_cuda_mul_mat_id_ai4(ggml_backend_cuda_context & ctx, const ggml_tensor
         idm = ai4k::launch_ids_helper(ids->data, ids->nb[0], ids->nb[1], n_used, n_tok, ne11, n_expert, bn,
                                     max_tiles, src0->nb[2], routing.get(), stream,
                                     zero_in_helper && ai4_id_skip_on() ? y_out : nullptr, M, aggregate, compact);
+        static const bool tail_skip = ai4_env_int("GGML_CUDA_AI4_TAIL_SKIP", nullptr, 1) != 0;   // INKPF3, exact
+        idm.tail_skip = tail_skip;
     }
     const uint8_t * W = (const uint8_t *) src0->data;
     float * Y = y_out;
     switch (ai4_lay_of(src0->type)) {
 #define AI4_MMID_U(L) \
         case L: \
-            if (xsh) { ai4_mm_id_kernels<L, 1>(W, q.get(), s.get(), Y, M, K, n_tok, n_expert, n_pairs, idm, bn, max_tiles, stream, sms); } \
-            else     { ai4_mm_id_kernels<L, 0>(W, q.get(), s.get(), Y, M, K, n_tok, n_expert, n_pairs, idm, bn, max_tiles, stream, sms); } \
+            if (xsh) { ai4_mm_id_kernels<L, 1>(W, xq, xs, Y, M, K, n_tok, n_expert, n_pairs, idm, bn, max_tiles, stream, sms); } \
+            else     { ai4_mm_id_kernels<L, 0>(W, xq, xs, Y, M, K, n_tok, n_expert, n_pairs, idm, bn, max_tiles, stream, sms); } \
             break;
         AI4_MMID_U(ai4k::LAY_AIT2_U)
         AI4_MMID_U(ai4k::LAY_AIT2P_U)
@@ -1840,7 +2114,7 @@ static __device__ __forceinline__ void moe_mixed_group(const ai4k::idmap & idm, 
 // keeps the direct SPW K order, so the outputs are the ungrouped launch's bits. Filters, the paired second projection
 // (upper half of x) and the fused SwiGLU work as in mmvr. GGML_MOE_CACHE_AI_GROUP=0 opts out.
 template <int LAY, int XSH, int KT>
-static __global__ void __launch_bounds__(128, 6) ai4_table_grouped(const int8_t * __restrict__ Xq,
+static __global__ void __launch_bounds__(128, 6) ai4_table_grouped(const uint8_t * __restrict__ W, const int8_t * __restrict__ Xq,
         const float * __restrict__ Xs, float * Y, int M, int K, const ai4k::idmap idm) {
     constexpr int WARPS = 4;
     const bool second = idm.table2 && (int) blockIdx.x >= (int) gridDim.x/2;
@@ -1877,7 +2151,8 @@ static __global__ void __launch_bounds__(128, 6) ai4_table_grouped(const int8_t 
     if (group.n == 0) {
         return;
     }
-    ai4k::mmvr_body<LAY, XSH, true, KT, 2, WARPS, 6, true, false, 1, 1, false, true, true>(nullptr, Xq, Xs, y, M, M, 1,
+    // W: the resident expert stack (expert e at W + e*nb02) when there is no slot table (INKSPEC resident grouping)
+    ai4k::mmvr_body<LAY, XSH, true, KT, 2, WARPS, 6, true, false, 1, 1, false, true, true>(m.table ? nullptr : W, Xq, Xs, y, M, M, 1,
             K, m, &group, bx);
 }
 
@@ -1886,14 +2161,23 @@ static bool ai4_table_grouped_on() {
     return on;
 }
 
+// INKSPEC: the same grouped launch for resident expert stacks (no slot table): in a multi-token MUL_MAT_ID (speculative
+// verify) the routes that picked one expert share one weight read. Same per-column K order as the ungrouped SPW launch,
+// so the outputs are its bits (cost1, Taichi 3090, Inkling AI4 fold: 512 greedy DSpark tokens, ids + logprobs identical;
+// verify decode 4/6/8 rows 22.89/29.29/35.30 -> 20.81/24.79/28.05 ms). Default on; GGML_CUDA_AI_RES_GROUP=0 opts out.
+static bool ai4_res_grouped_on() {
+    static const bool on = ai4_env_int("GGML_CUDA_AI_RES_GROUP", nullptr, 1) != 0;
+    return on;
+}
+
 template <int LAY, int XSH, int KT>
-static bool ai4_table_grouped_try(const int8_t * q, const float * s, float * Y, int M, int K, cudaStream_t stream,
+static bool ai4_table_grouped_try(const uint8_t * W, const int8_t * q, const float * s, float * Y, int M, int K, cudaStream_t stream,
                                   const ai4k::idmap & idm, int max_tiles) {
     // one token has nothing to share; the native-id map (bank) and fused activations keep their own launches.
     // Paired launches (table2) stay ungrouped: the grouped second projection gives wrong output (f3q/f3r 11-02:
     // every bank route of that half off from element 0, unpaired grouped clean), and the paired ungrouped launch
     // was the faster one anyway (f3v2). This is what broke P1PLAIN-GU at >= 4 tokens (11-03 'incomplete output').
-    if (!ai4_table_grouped_on() || !idm.table || idm.table2 || idm.no_group || idm.direct_map || idm.direct_x ||
+    if (!ai4_table_grouped_on() || (!idm.table && (!ai4_res_grouped_on() || W == nullptr || idm.lean)) || idm.table2 || idm.no_group || idm.direct_map || idm.direct_x ||
             idm.direct_n_used <= 0 || max_tiles/idm.direct_n_used < 2 || M % 16 != 0) {
         return false;
     }
@@ -1907,7 +2191,7 @@ static bool ai4_table_grouped_try(const int8_t * q, const float * s, float * Y, 
         attr_set[dev & 63] = true;
     }
     const dim3 grid(((M/16 + WARPS - 1)/WARPS)*(idm.table2 ? 2 : 1), idm.direct_n_used, max_tiles/idm.direct_n_used);
-    ai4_table_grouped<LAY, XSH, KT><<<grid, WARPS*32, smem, stream>>>(q, s, Y, M, K, idm);
+    ai4_table_grouped<LAY, XSH, KT><<<grid, WARPS*32, smem, stream>>>(W, q, s, Y, M, K, idm);
     static bool logged = false;
     if (!logged) {
         logged = true;
@@ -2969,13 +3253,16 @@ static int aif_mmv_pf() {
 
 template <int XSH, bool ROW_SCALE = false, int B = 5, int V = 2, uint32_t C = AIF25_MUL, int SCALE_CHUNKS = 5>
 static void aif25_mmv(const uint8_t * w, const int8_t * q, const float * scales, float * y, int M, int K, int64_t N,
-                      cudaStream_t stream) {
+                      cudaStream_t stream, const uint8_t * group_mask = nullptr) {
     // CUDA grid.y is limited to 65535; each block handles eight activation rows.
     for (int64_t n0 = 0; n0 < N; n0 += 8*65535) {
         const int nr = (int) std::min<int64_t>(N-n0, 8*65535);
         const dim3 grid(M/16, (nr+7)/8);
         const float * xs = scales + (size_t)n0*(K >> (7+XSH));
-        if (aif_mmv_pf()) {
+        if (group_mask != nullptr) {
+            // [KAIFUSE R2] row-group subset (draft shortlist); the PF kernel, bit-identical to the plain one
+            magic2::mmv<B,V,C,XSH,ROW_SCALE,SCALE_CHUNKS,true,true><<<grid,128,0,stream>>>(w, q+(size_t)n0*K, xs, y+(size_t)n0*M, M,K,nr, group_mask);
+        } else if (aif_mmv_pf()) {
             magic2::mmv<B,V,C,XSH,ROW_SCALE,SCALE_CHUNKS,true><<<grid,128,0,stream>>>(w, q+(size_t)n0*K, xs, y+(size_t)n0*M, M,K,nr);
         } else {
             magic2::mmv<B,V,C,XSH,ROW_SCALE,SCALE_CHUNKS><<<grid,128,0,stream>>>(w, q+(size_t)n0*K, xs, y+(size_t)n0*M, M,K,nr);
@@ -2986,20 +3273,20 @@ static void aif25_mmv(const uint8_t * w, const int8_t * q, const float * scales,
 
 // The mmv call for each fractional type (also the reference of GGML_CUDA_AIF25_MMQ_CHECK).
 static void aif25_mmv_type(ggml_type type, int xsh, const uint8_t * w, const int8_t * q, const float * scales, float * y,
-                           int M, int K, int64_t N, cudaStream_t stream) {
+                           int M, int K, int64_t N, cudaStream_t stream, const uint8_t * group_mask = nullptr) {
     if (type == GGML_TYPE_AIF175_U2) {
-        aif25_mmv<1, true, 7, 4, AIF175_MUL, 4>(w, q, scales, y, M, K, N, stream);
+        aif25_mmv<1, true, 7, 4, AIF175_MUL, 4>(w, q, scales, y, M, K, N, stream, group_mask);
     } else if (type == GGML_TYPE_AIF25_U2_512) {
         // K % 512 == 0, so activation scales always cover 256 columns (xsh == 1); four chunks share the row scales.
-        aif25_mmv<1, true, 5, 2, AIF25_MUL, 4>(w, q, scales, y, M, K, N, stream);
+        aif25_mmv<1, true, 5, 2, AIF25_MUL, 4>(w, q, scales, y, M, K, N, stream, group_mask);
     } else if (type == GGML_TYPE_AIF25_U2 && xsh) {
-        aif25_mmv<1, true>(w, q, scales, y, M, K, N, stream);
+        aif25_mmv<1, true>(w, q, scales, y, M, K, N, stream, group_mask);
     } else if (type == GGML_TYPE_AIF25_U2) {
-        aif25_mmv<0, true>(w, q, scales, y, M, K, N, stream);
+        aif25_mmv<0, true>(w, q, scales, y, M, K, N, stream, group_mask);
     } else if (xsh) {
-        aif25_mmv<1>(w, q, scales, y, M, K, N, stream);
+        aif25_mmv<1>(w, q, scales, y, M, K, N, stream, group_mask);
     } else {
-        aif25_mmv<0>(w, q, scales, y, M, K, N, stream);
+        aif25_mmv<0>(w, q, scales, y, M, K, N, stream, group_mask);
     }
 }
 
@@ -3020,10 +3307,14 @@ void ggml_cuda_mul_mat_aif25(ggml_backend_cuda_context & ctx, const ggml_tensor 
     const int64_t N = ggml_nrows(x);
     const int xsh = K % 256 == 0 ? 1 : 0;
     auto stream = ctx.stream();
-    ggml_cuda_pool_alloc<int8_t> q(ctx.pool(), (size_t)N*K);
-    ggml_cuda_pool_alloc<float> scales(ctx.pool(), (size_t)N*(K >> (7+xsh)));
-    // The pair kernel reads rotated columns in their original order.
-    ai4_quantize_x<false, false, true>((const float *)x->data, N, K, xsh, q.get(), scales.get(), stream);
+    ggml_cuda_pool_alloc<int8_t> qa(ctx.pool());
+    ggml_cuda_pool_alloc<float> sa(ctx.pool());
+    int8_t * qp = nullptr;
+    float  * sp = nullptr;
+    // quantize_act's float4 loads need 16-B aligned rows (K % 128 == 0 keeps every row aligned; as ggml_cuda_mul_mat_ai4)
+    GGML_ASSERT(((uintptr_t) x->data & 15) == 0);
+    // The pair kernel reads rotated columns in their original order. [KAIFUSE R1] shared per input group.
+    ai4_prep(ctx, dst->src[1] == x ? x : nullptr, (const float *) x->data, N, K, xsh, AI4_PREP_LINEAR, qa, sa, qp, sp);
     const uint8_t * wd = (const uint8_t *) w->data;
     float * y = (float *) dst->data;
     const int tile = aif25_mmq_tile();
@@ -3032,8 +3323,8 @@ void ggml_cuda_mul_mat_aif25(ggml_backend_cuda_context & ctx, const ggml_tensor 
     // [KAIMULTI] the narrow kernel obeys the same kill switches (GGML_CUDA_AIF25_MMQ=0, GGML_CUDA_AIF_RS_MMQ=0) plus its own
     const bool mmq_ok = (!row_scale || aif_rs_mmq()) && tile > 0;
     const bool wide = mmq_ok && N >= aif25_mmq_min();
-    if ((wide && ggml_cuda_aif25_mmq(w->type, xsh, tile, aif25_mmq_strips(), wd, q.get(), scales.get(), y, M, K, N, stream)) ||
-            (mmq_ok && aif_narrow(N) && ggml_cuda_aif25_mmq_narrow(w->type, xsh, wd, q.get(), scales.get(), y, M, K, N, stream))) {
+    if ((wide && ggml_cuda_aif25_mmq(w->type, xsh, tile, aif25_mmq_strips(), wd, qp, sp, y, M, K, N, stream)) ||
+            (mmq_ok && aif_narrow(N) && ggml_cuda_aif25_mmq_narrow(w->type, xsh, wd, qp, sp, y, M, K, N, stream))) {
         cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
         if (aif25_mmq_check()) {
             CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
@@ -3049,7 +3340,7 @@ void ggml_cuda_mul_mat_aif25(ggml_backend_cuda_context & ctx, const ggml_tensor 
             ggml_cuda_pool_alloc<float> ref(ctx.pool(), (size_t) n_out);
             ggml_cuda_pool_alloc<unsigned long long> count(ctx.pool(), 1);
             CUDA_CHECK(cudaMemsetAsync(count.get(), 0, sizeof(unsigned long long), stream));
-            aif25_mmv_type(w->type, xsh, wd, q.get(), scales.get(), ref.get(), M, K, N, stream);
+            aif25_mmv_type(w->type, xsh, wd, qp, sp, ref.get(), M, K, N, stream);
             k_aif25_bits_differ<<<(unsigned) ((n_out + 255)/256), 256, 0, stream>>>(y, ref.get(), n_out, count.get());
             CUDA_CHECK(cudaGetLastError());
             unsigned long long differ = 0;
@@ -3067,5 +3358,93 @@ void ggml_cuda_mul_mat_aif25(ggml_backend_cuda_context & ctx, const ggml_tensor 
         }
         return;
     }
-    aif25_mmv_type(w->type, xsh, wd, q.get(), scales.get(), y, M, K, N, stream);
+    if (ggml_cuda_ai4_decode_fast_frac_try(ctx, w->type, xsh, wd, qp, sp, y, M, K, N)) {
+        return;
+    }
+    aif25_mmv_type(w->type, xsh, wd, qp, sp, y, M, K, N, stream);
+}
+
+// [KAIFUSE R2] Draft vocabulary shortlist on a fractional AI+ head (AIF25_U / AIF25_U2 / AIF175_U2 / AIF25_U2_512).
+// The graph scores the shortlisted rows as one-row experts: dst [1, n_sel, n_out] = MUL_MAT_ID(head viewed as
+// [K, 1, n_vocab], x [K, 1, n_out], ids [n_sel, n_out], ids row stride 0 when one list serves every output). The head
+// is stored in 16-row units, so the rows cannot be read one by one: mark the 16-row groups that hold a shortlisted id,
+// run the head's own mmv on those groups only (the others exit at once), and gather the shortlisted logits. Every
+// computed row is the full-head kernel's arithmetic on the same inputs, so the shortlisted logits are bit-identical to
+// scoring the full head and gathering (the reference path, LLAMA_RM24H_AIHEAD=2). Out-of-range ids read 0.0f here
+// (the graph only passes vocab ids < n_rows). The x prep goes through the R1 cache like any other AI+ consumer.
+static __global__ void k_aif_rows_mark(const int32_t * __restrict__ ids, int64_t ids_nb1, int n_sel, int n_out,
+                                       int n_rows, uint8_t * __restrict__ group_mask) {
+    const int j = blockIdx.x*blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (j >= n_sel || t >= n_out) {
+        return;
+    }
+    const int32_t id = *(const int32_t *) ((const char *) ids + t*ids_nb1 + (int64_t) j*sizeof(int32_t));
+    if (id >= 0 && id < n_rows) {
+        group_mask[id >> 4] = 1;
+    }
+}
+
+static __global__ void k_aif_rows_gather(const float * __restrict__ y, const int32_t * __restrict__ ids, int64_t ids_nb1,
+                                         int n_sel, int n_rows, float * __restrict__ dst, int64_t dst_nb2) {
+    const int j = blockIdx.x*blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (j >= n_sel) {
+        return;
+    }
+    const int32_t id = *(const int32_t *) ((const char *) ids + t*ids_nb1 + (int64_t) j*sizeof(int32_t));
+    float * d = (float *) ((char *) dst + t*dst_nb2) + j;
+    *d = id >= 0 && id < n_rows ? y[(int64_t) t*n_rows + id] : 0.0f;
+}
+
+bool ggml_cuda_aif_rows_supported(const ggml_tensor * op) {
+    if (op->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+    const ggml_tensor * w = op->src[0], * x = op->src[1], * ids = op->src[2];
+    const ggml_type t = w->type;
+    if (!(t == GGML_TYPE_AIF25_U || t == GGML_TYPE_AIF25_U2 || t == GGML_TYPE_AIF175_U2 || t == GGML_TYPE_AIF25_U2_512)) {
+        return false;
+    }
+    const int64_t K = w->ne[0], n_rows = w->ne[2];
+    return w->ne[1] == 1 && w->ne[3] == 1 && K % 128 == 0 && K <= INT32_MAX && n_rows % 16 == 0 && n_rows <= INT32_MAX &&
+        (t != GGML_TYPE_AIF25_U2 || K % 640 == 0) && (t != GGML_TYPE_AIF175_U2 || K % 512 == 0) &&
+        (t != GGML_TYPE_AIF25_U2_512 || K % 512 == 0) &&
+        ggml_is_contiguous(w) &&
+        x->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32 &&
+        x->ne[0] == K && x->ne[1] == 1 && x->ne[3] == 1 && ggml_is_contiguous(x) &&
+        ids->ne[1] == x->ne[2] && ids->ne[2] == 1 && ids->nb[0] == sizeof(int32_t) &&
+        op->ne[0] == 1 && op->ne[1] == ids->ne[0] && op->ne[2] == x->ne[2] && op->nb[1] == sizeof(float) &&
+        x->ne[2] <= 8;
+}
+
+void ggml_cuda_mul_mat_id_aif_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_cuda_aif_rows_supported(dst));
+    const ggml_tensor * w = dst->src[0], * x = dst->src[1], * ids = dst->src[2];
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    GGML_ASSERT(GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE);
+    cudaStream_t stream = ctx.stream();
+    const int K = (int) w->ne[0], n_rows = (int) w->ne[2];
+    const int n_out = (int) x->ne[2], n_sel = (int) ids->ne[0];
+    const int xsh = K % 256 == 0 ? 1 : 0;
+
+    ggml_cuda_pool_alloc<int8_t> qa(ctx.pool());
+    ggml_cuda_pool_alloc<float>  sa(ctx.pool());
+    int8_t * qp = nullptr;
+    float  * sp = nullptr;
+    // the same prep the full-head MUL_MAT runs (aif25: linear layout), keyed like any other AI+ consumer
+    ai4_prep(ctx, dst->src[1] == x ? x : nullptr, (const float *) x->data, n_out, K, xsh, AI4_PREP_LINEAR, qa, sa, qp, sp);
+
+    ggml_cuda_pool_alloc<uint8_t> mask(ctx.pool(), (size_t) n_rows/16);
+    ggml_cuda_pool_alloc<float>   y(ctx.pool(), (size_t) n_out*n_rows);
+    CUDA_CHECK(cudaMemsetAsync(mask.get(), 0, (size_t) n_rows/16, stream));
+    const dim3 gs((n_sel + 255)/256, n_out);
+    k_aif_rows_mark<<<gs, 256, 0, stream>>>((const int32_t *) ids->data, ids->nb[1], n_sel, n_out, n_rows, mask.get());
+    CUDA_CHECK(cudaGetLastError());
+    if (!ggml_cuda_ai4_decode_fast_frac_try(ctx, w->type, xsh, (const uint8_t *) w->data, qp, sp, y.get(), n_rows, K, n_out, mask.get())) {
+        aif25_mmv_type(w->type, xsh, (const uint8_t *) w->data, qp, sp, y.get(), n_rows, K, n_out, stream, mask.get());
+    }
+    k_aif_rows_gather<<<gs, 256, 0, stream>>>(y.get(), (const int32_t *) ids->data, ids->nb[1], n_sel, n_rows,
+                                              (float *) dst->data, dst->nb[2]);
+    CUDA_CHECK(cudaGetLastError());
 }

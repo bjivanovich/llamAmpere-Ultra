@@ -21,7 +21,8 @@
 #include <utility>
 #include <vector>
 
-#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+// not with an MSVC target: __builtin_cpu_supports needs the compiler-rt __cpu_model, which is not linked there
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
 #include <immintrin.h>
 #define COMMON_TOPK_AVX2 1
 #else
@@ -1101,21 +1102,47 @@ struct llama_sampler * common_sampler_get_backend_verify(struct common_sampler *
 struct llama_sampler * common_sampler_get_topk_backend(struct common_sampler * gsmpl, const struct llama_model * model) {
     // fused_top_k > 0 means the CPU chain's first live samplers are [logit-bias,] top-k, so the CPU chain sees the same
     // candidates from the K best of the biased row as from the full row (the bias is applied on the card first)
-    if (!gsmpl || gsmpl->grmr || gsmpl->rbudget || gsmpl->fused_top_k <= 0 ||
+    // [HOSTGAP08] K > 64 keeps the full-row path: the card's wide-row top-k at K > 64 is the radix select or a full sort
+    if (!gsmpl || gsmpl->grmr || gsmpl->rbudget || gsmpl->fused_top_k <= 0 || gsmpl->fused_top_k > 64 ||
             gsmpl->params.temp <= 0.0f || gsmpl->params.mirostat != 0 || gsmpl->params.n_probs != 0) {
         return nullptr;
+    }
+    // [HOSTGAP08] the card exports biased logits and the CPU chain applies its own logit-bias sampler again, so only bans
+    // (-INFINITY, where twice is still -INFINITY) are exact here; a finite bias takes the full-row path
+    for (const auto & b : gsmpl->fused_topk_bias) {
+        if (b.bias != -INFINITY) {
+            return nullptr;
+        }
     }
     if (!gsmpl->topk_backend) {
         auto params = llama_sampler_chain_default_params();
         params.no_perf = gsmpl->params.no_perf;
         gsmpl->topk_backend = llama_sampler_chain_init(params);
         if (!gsmpl->fused_topk_bias.empty()) {
-            // request bans (for example the end-of-turn ids) are forced to -INFINITY before the K best are kept
-            llama_sampler_chain_add(gsmpl->topk_backend, llama_sampler_init_logit_bias(
-                    llama_vocab_n_tokens(llama_model_get_vocab(model)), gsmpl->fused_topk_bias.size(), gsmpl->fused_topk_bias.data()));
+            // request bans (for example the end-of-turn ids) are forced to -INFINITY before the K best are kept.
+            // INKSPEC2: out-of-range ids (unchecked CLI --logit-bias) are dropped, as the CPU paths ignore them (the card
+            // sampler asserts on them), and repeated bans are kept once (no duplicate rows in the card's set_rows)
+            const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+            std::vector<llama_logit_bias> bans;
+            for (const auto & b : gsmpl->fused_topk_bias) {
+                if (b.token >= 0 && b.token < n_vocab &&
+                        std::none_of(bans.begin(), bans.end(), [&](const llama_logit_bias & x) { return x.token == b.token; })) {
+                    bans.push_back(b);
+                }
+            }
+            if (!bans.empty()) {
+                llama_sampler_chain_add(gsmpl->topk_backend, llama_sampler_init_logit_bias(n_vocab, bans.size(), bans.data()));
+            }
         }
-        // K >= 64 takes the card's radix-select path (wide rows with a small K fall to a full-row sort)
-        llama_sampler_chain_add(gsmpl->topk_backend, llama_sampler_init_top_k(std::max(gsmpl->fused_top_k, 64)));
+        // [HOSTGAP08] K = the chain's own top-k: the CPU chain needs no more candidates than that, and the card's tiled /
+        // split top-k paths (ggml-cuda/top-k.cu) take wide rows at any K <= 64 (same set as the full row up to equal logits). LLAMA_MTP_TOPK_K=N raises K to N
+        // (the old behavior was 64, which went to the radix select).
+        static const int k_min = [] {
+            const char * e = std::getenv("LLAMA_MTP_TOPK_K");
+            return e ? std::min(64, std::max(0, std::atoi(e))) : 0;  // K <= 64: wider rows go to the slow full-row sort
+        }();
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+        llama_sampler_chain_add(gsmpl->topk_backend, llama_sampler_init_top_k(std::min(n_vocab, std::max(gsmpl->fused_top_k, k_min))));
     }
     return gsmpl->topk_backend;
 }
@@ -1425,14 +1452,24 @@ std::vector<double> common_sampler_pq_mode_distribution(const llama_token_data_a
     }
     if (total <= 0.0) { return law; }
     // Exact verification emits p. Rescue redirects each rejected-draft/replacement pair's
-    // joint mass, excess[d] * residual[y] / total, from y to d when p(d) >= p(y).
+    // joint mass, excess[d] * residual[y] / total, from y to d when kappa * p(d) >= p(y), scaled by alpha.
     // Drafts outside p have p(d)=0 and cannot beat a positive residual replacement.
+    static const double mb_kappa = [] {
+        const char * e = std::getenv("LLAMA_SPEC_MB_KAPPA");
+        const double v = e && *e ? std::atof(e) : 1.0;
+        return (v >= 1.0 && std::isfinite(v)) ? v : 1.0;
+    }();
+    static const double mb_alpha = [] {
+        const char * e = std::getenv("LLAMA_SPEC_MB_ALPHA");
+        const double v = e && *e ? std::atof(e) : 1.0;
+        return (v >= 0.0 && v <= 1.0 && std::isfinite(v)) ? v : 1.0;
+    }();
     for (size_t d = 0; d < p.size; ++d) {
-        if (excess[d] <= 0.0 || (is_stop && is_stop(p.data[d].id))) { continue; }
+        if (excess[d] <= 0.0 || p.data[d].p <= 0.0f || (is_stop && is_stop(p.data[d].id))) { continue; }
         for (size_t y = 0; y < p.size; ++y) {
-            if (residual[y] <= 0.0 || p.data[d].p < p.data[y].p ||
+            if (residual[y] <= 0.0 || mb_kappa * (double) p.data[d].p < (double) p.data[y].p ||
                     (is_stop && is_stop(p.data[y].id))) { continue; }
-            const double moved = excess[d] * residual[y] / total;
+            const double moved = mb_alpha * excess[d] * residual[y] / total;
             law[d] += moved;
             law[y] -= moved;
         }
@@ -1444,7 +1481,39 @@ template<bool cache_q, bool beat>
 static common_sampler_pq_result common_sampler_verify_pq_impl(const llama_token_data_array & p, const std::vector<llama_token_data> & q,
         llama_token d, llama_token x, std::mt19937 & rng, common_sampler_pq_stats & stats,
         const llama_vocab * vocab, const std::function<bool(llama_token)> & is_stop) {
+    // [T5-IDLE] H6: stack-allocated open-addressed hash table for O(1) q lookup when p is wide (e.g. top_k=0)
+    // and |q| <= 32, avoiding O(|p|*|q|) linear scan with zero heap allocation and bit-identical results.
+    constexpr size_t Q_HASH_SIZE = 64;
+    constexpr size_t Q_HASH_MASK = Q_HASH_SIZE - 1;
+    const bool use_q_hash = p.size > 16 && q.size() >= 8 && q.size() <= 32;
+    llama_token q_hash_keys[Q_HASH_SIZE];
+    double      q_hash_vals[Q_HASH_SIZE];
+    if (use_q_hash) {
+        for (size_t s = 0; s < Q_HASH_SIZE; ++s) {
+            q_hash_keys[s] = LLAMA_TOKEN_NULL;
+        }
+        for (const auto & c : q) {
+            size_t slot = ((uint32_t) c.id * 2654435761u) & Q_HASH_MASK;
+            while (q_hash_keys[slot] != LLAMA_TOKEN_NULL && q_hash_keys[slot] != c.id) {
+                slot = (slot + 1) & Q_HASH_MASK;
+            }
+            if (q_hash_keys[slot] == LLAMA_TOKEN_NULL) {
+                q_hash_keys[slot] = c.id;
+                q_hash_vals[slot] = c.p;
+            }
+        }
+    }
     auto q_of = [&](llama_token id) -> double {
+        if (use_q_hash) {
+            size_t slot = ((uint32_t) id * 2654435761u) & Q_HASH_MASK;
+            while (q_hash_keys[slot] != LLAMA_TOKEN_NULL) {
+                if (q_hash_keys[slot] == id) {
+                    return q_hash_vals[slot];
+                }
+                slot = (slot + 1) & Q_HASH_MASK;
+            }
+            return 0.0;
+        }
         for (const auto & c : q) {
             if (c.id == id) {
                 return c.p;
@@ -1525,7 +1594,21 @@ static common_sampler_pq_result common_sampler_verify_pq_impl(const llama_token_
     const auto ends = [&](llama_token id) {
         return (vocab && llama_vocab_is_eog(vocab, id)) || (is_stop && is_stop(id));
     };
-    if (beat && !ends(d) && !ends(res.replacement) && p_d >= res.p_replacement) {
+    // Bounded-KL mode-biasing (OPT7): defaults (kappa=1.0, alpha=1.0) are bit-identical to stock p_d >= p_replacement.
+    // Opt-in knobs: LLAMA_SPEC_MB_KAPPA (e.g. 3.0) allows rescuing when kappa * p_d >= p_replacement (bounded ratio <= kappa),
+    // LLAMA_SPEC_MB_ALPHA (e.g. 0.5) throttles rescue probability to keep KL bounded.
+    static const double mb_kappa = [] {
+        const char * e = std::getenv("LLAMA_SPEC_MB_KAPPA");
+        const double v = e && *e ? std::atof(e) : 1.0;
+        return (v >= 1.0 && std::isfinite(v)) ? v : 1.0;
+    }();
+    static const double mb_alpha = [] {
+        const char * e = std::getenv("LLAMA_SPEC_MB_ALPHA");
+        const double v = e && *e ? std::atof(e) : 1.0;
+        return (v >= 0.0 && v <= 1.0 && std::isfinite(v)) ? v : 1.0;
+    }();
+    if (beat && !ends(d) && !ends(res.replacement) && p_d > 0.0 && mb_kappa * p_d >= res.p_replacement &&
+            (mb_alpha >= 1.0 || uniform(rng) < mb_alpha)) {
         res.id = d;
         res.accepted = true;
         res.rescued = true;

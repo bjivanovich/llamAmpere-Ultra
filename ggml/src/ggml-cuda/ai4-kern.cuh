@@ -97,6 +97,9 @@ struct idmap {
     // fork AIPTAB lean: grouped slab-per-warp launches with exactly one route per expert decode AIT2_U2 with the
     // full-sum level rule (one IMAD + one DP4A per weight, no level packing, no IMMA); GGML_MOE_BANK_LEAN=1
     bool lean = false;
+    // fork INKPF3: GEMM-ID token tiles narrower than BN skip the MMA groups of 32 columns that hold no token (those
+    // columns are never stored, so the stored outputs are bit-identical). GGML_CUDA_AI4_TAIL_SKIP=0 = off.
+    bool tail_skip = false;
 };
 
 // fork AIPFIX D6: arrivals per (route column, 16-row slice) when both projections of a route are stored by the same
@@ -643,6 +646,11 @@ static __global__ void __launch_bounds__(M_SLABS*N_WARPS*32, MINB) gemm(
 
 #pragma unroll
             for (int nb = 0; nb < NTI; nb += NTB) {
+                if constexpr (ID) {
+                    if (idm.tail_skip && (nw*NTI + nb)*8 >= N) {
+                        continue;   // warp-uniform (block-uniform at N_WARPS=1): this tile has no token in columns [(nw*NTI + nb)*8, +NTB*8)
+                    }
+                }
                 uint4 xf[NTB][2];
                 float dx[NTB][2];
 #pragma unroll
@@ -768,10 +776,11 @@ constexpr __host__ __device__ int mmv_stage_bytes() { return ch_bytes<LAY>() + 6
 template <int STAGES, bool XREG, int LAY = LAY_AIT4_U, int WARPS = MMV_WARPS>
 constexpr __host__ __device__ int mmv_smem_bytes() { return WARPS*STAGES*mmv_stage_bytes<XREG, LAY>(); }
 
-template <int STAGES, int MINB, bool XREG, int LAY, int XSH, bool ID, int WARPS = MMV_WARPS>
-static __global__ void __launch_bounds__(WARPS*32, MINB) mmv(
+// [INKDENSE] the mmv body with the slab passed in: mmv uses blockIdx.x, mmv_grp a block's slab within its group member
+template <int STAGES, int MINB, bool XREG, int LAY, int XSH, bool ID, int WARPS>
+static __device__ __forceinline__ void mmv_body(
         const uint8_t * __restrict__ W, const int8_t * __restrict__ Xq, const float * __restrict__ Xs,
-        float * __restrict__ Y, int64_t ldy, int M, int N, int K, const idmap idm) {
+        float * __restrict__ Y, int64_t ldy, int M, int N, int K, const idmap & idm, const int slab) {
     constexpr int MMV_WARPS = WARPS;   // body below is written against this name
     static_assert(WARPS >= 2, "ai4 mmv needs at least 2 warps");
     static_assert(WARPS * 32 <= 1024, "ai4 mmv block");
@@ -783,7 +792,6 @@ static __global__ void __launch_bounds__(WARPS*32, MINB) mmv(
     extern __shared__ __align__(16) uint8_t smem[];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int g = lane >> 2, t = lane & 3;
-    const int slab = blockIdx.x;
     const int nk = K/RQ4_CHUNK;
     const int XSN = K >> (7 + XSH);
     const int * prow = nullptr;
@@ -948,6 +956,53 @@ static __global__ void __launch_bounds__(WARPS*32, MINB) mmv(
         }
     }
     (void) M;
+}
+
+template <int STAGES, int MINB, bool XREG, int LAY, int XSH, bool ID, int WARPS = MMV_WARPS>
+static __global__ void __launch_bounds__(WARPS*32, MINB) mmv(
+        const uint8_t * __restrict__ W, const int8_t * __restrict__ Xq, const float * __restrict__ Xs,
+        float * __restrict__ Y, int64_t ldy, int M, int N, int K, const idmap idm) {
+    mmv_body<STAGES, MINB, XREG, LAY, XSH, ID, WARPS>(W, Xq, Xs, Y, ldy, M, N, K, idm, blockIdx.x);
+}
+
+// [INKDENSE] grouped dense mmv: up to MMV_GRP_MAX products of one layout and K that read the same activations
+// (Inkling q / gate / rel / k / v of one visit) in one launch. Block b runs member s = the last with s0[s] <= b, slab
+// b - s0[s]: the same per-slab arithmetic as one mmv launch per member, so the outputs are bitwise equal.
+constexpr int MMV_GRP_MAX = 8;
+struct mmv_group {
+    const uint8_t * W[MMV_GRP_MAX];
+    float *         Y[MMV_GRP_MAX];
+    int             M[MMV_GRP_MAX];
+    int             s0[MMV_GRP_MAX + 1];   // first block of each member; s0[n] = total blocks
+    int             n;
+};
+
+template <int STAGES, int MINB, bool XREG, int LAY, int XSH, int WARPS = MMV_WARPS>
+static __global__ void __launch_bounds__(WARPS*32, MINB) mmv_grp(
+        const mmv_group grp, const int8_t * __restrict__ Xq, const float * __restrict__ Xs, int N, int K) {
+    const int b = blockIdx.x;
+    int s = 0;
+#pragma unroll
+    for (int j = 1; j < MMV_GRP_MAX; ++j) {
+        if (j < grp.n && b >= grp.s0[j]) {
+            s = j;
+        }
+    }
+    mmv_body<STAGES, MINB, XREG, LAY, XSH, false, WARPS>(grp.W[s], Xq, Xs, grp.Y[s], grp.M[s], grp.M[s], N, K, idmap{},
+                                                         b - grp.s0[s]);
+}
+
+template <int STAGES = 2, int MINB = 6, bool XREG = true, int LAY = LAY_AIT4_U, int XSH = 1, int WARPS = MMV_WARPS>
+static void launch_mmv_grp(const mmv_group & grp, const int8_t * Xq, const float * Xs, int N, int K, cudaStream_t stream) {
+    constexpr int smem = mmv_smem_bytes<STAGES, XREG, LAY, WARPS>();
+    static bool attr_set[64] = {};
+    int dev = 0;
+    CUDA_CHECK_AI4K(cudaGetDevice(&dev));
+    if (!attr_set[dev & 63]) {
+        CUDA_CHECK_AI4K(cudaFuncSetAttribute(mmv_grp<STAGES, MINB, XREG, LAY, XSH, WARPS>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+        attr_set[dev & 63] = true;
+    }
+    mmv_grp<STAGES, MINB, XREG, LAY, XSH, WARPS><<<grp.s0[grp.n], WARPS*32, smem, stream>>>(grp, Xq, Xs, N, K);
 }
 
 // ID = true: grid.y = max_experts = an upper bound of the token tiles (ids_max_tiles with bn = MMV_ID_BN; blocks past
@@ -1757,21 +1812,11 @@ static void launch_mmvr(const uint8_t * W, const int8_t * Xq, const float * Xs, 
 // Activations for H128 tensors (AI+ units with K % 256 != 0): rotate each 128 block by (1/sqrt(128)) H128 D (D = the first 128
 // sign bits), int8-quantize with one fp32 scale per (token, 128 K) at s[tok*(K/128) + block], bytes in the same fragment
 // order as rq4::quantize_act inside a 128 chunk. One half-warp per (token, 128 block); 4 warps = 8 blocks per CTA.
+// quantize_act128_regs: the rotate + quantize + store of quantize_act128_body for the 8 values v (elements cb*128 + l*8 + e of
+// row tok) a lane already holds; a producer kernel that computes those values may call it in place of the load (INKSITUQ).
 template <bool SWAP8 = false, bool XPERM = false, bool LINEAR = false>
-static __device__ __forceinline__ void quantize_act128_body(
-        const float * __restrict__ x, int64_t sx, int8_t * __restrict__ q, float * __restrict__ s, int K, int N,
-        int bx, int tok) {
-    const int lane = threadIdx.x & 31;
-    const int l    = lane & 15;
-    const int cb   = (bx*4 + (threadIdx.x >> 5))*2 + (lane >> 4);
-    const bool live = cb*128 < K && tok < N;   // the whole warp runs the shuffles; dead half-warps only skip I/O
-    float v[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-    if (live) {
-        const float * xr = x + (int64_t) tok*sx + cb*128 + l*8;
-        const float4 u0 = *(const float4 *) xr;
-        const float4 u1 = *(const float4 *) (xr + 4);
-        v[0] = u0.x; v[1] = u0.y; v[2] = u0.z; v[3] = u0.w; v[4] = u1.x; v[5] = u1.y; v[6] = u1.z; v[7] = u1.w;
-    }
+static __device__ __forceinline__ void quantize_act128_regs(float (&v)[8], const bool live, const int l, const int cb,
+        int8_t * __restrict__ q, float * __restrict__ s, int K, int tok) {
     const uint32_t sw = rq4::d_sign_bits[l >> 2] >> ((l & 3)*8);
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
@@ -1837,6 +1882,24 @@ static __device__ __forceinline__ void quantize_act128_body(
     if (l == 0) {
         s[(int64_t) tok*(K/128) + cb] = d;
     }
+}
+
+template <bool SWAP8 = false, bool XPERM = false, bool LINEAR = false>
+static __device__ __forceinline__ void quantize_act128_body(
+        const float * __restrict__ x, int64_t sx, int8_t * __restrict__ q, float * __restrict__ s, int K, int N,
+        int bx, int tok) {
+    const int lane = threadIdx.x & 31;
+    const int l    = lane & 15;
+    const int cb   = (bx*4 + (threadIdx.x >> 5))*2 + (lane >> 4);
+    const bool live = cb*128 < K && tok < N;   // the whole warp runs the shuffles; dead half-warps only skip I/O
+    float v[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    if (live) {
+        const float * xr = x + (int64_t) tok*sx + cb*128 + l*8;
+        const float4 u0 = *(const float4 *) xr;
+        const float4 u1 = *(const float4 *) (xr + 4);
+        v[0] = u0.x; v[1] = u0.y; v[2] = u0.z; v[3] = u0.w; v[4] = u1.x; v[5] = u1.y; v[6] = u1.z; v[7] = u1.w;
+    }
+    quantize_act128_regs<SWAP8, XPERM, LINEAR>(v, live, l, cb, q, s, K, tok);
 }
 
 template <bool SWAP8 = false, bool XPERM = false, bool LINEAR = false>

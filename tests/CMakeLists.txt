@@ -219,6 +219,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     endif()
     llama_build_and_test(test-sampling.cpp  LABEL behavior)   # fork: uses common/sampling.h, so keep the llama-common default link
     llama_build_and_test(test-sampler-topk-exact.cpp)
+    llama_build_and_test(test-sampler-topk-law.cpp)    # [HOSTGAP08]
     llama_build_and_test(test-spec-beat.cpp)
     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
     llama_build_and_test(test-grammar-parser.cpp  LABEL behavior  LINK llama)
@@ -586,6 +587,10 @@ if (GGML_CUDA)
     add_test(NAME test-aif25-mmq-narrow COMMAND $<TARGET_FILE:test-aif25-mmq>)
     set_tests_properties(test-aif25-mmq-narrow PROPERTIES
         ENVIRONMENT "GGML_CUDA_AIF25_MMQ_MIN=64" SKIP_RETURN_CODE 77 LABELS cuda)
+    # [KAIFUSE] shared AI+ prep (R1) and the AIF draft shortlist rows (R2), bit for bit (exits 77 without a CUDA device)
+    llama_build_and_test(test-kaifuse.cpp LABEL cuda)
+    set_tests_properties(test-kaifuse PROPERTIES SKIP_RETURN_CODE 77)
+    llama_build(test-kaifuse-logits.cpp) # [KAIFUSE] real-model logit hashes for the R1 identity check (needs a model)
 endif()
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 # the test serves its repos from an httplib server, and the library links it privately
@@ -636,6 +641,10 @@ llama_test(test-fattn-mma-config)
 add_executable(test-rpb-knobs test-rpb-knobs.cpp)
 target_include_directories(test-rpb-knobs PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
 llama_test(test-rpb-knobs)
+
+add_executable(test-dspark-head test-dspark-head.cpp)
+target_include_directories(test-dspark-head PRIVATE ${PROJECT_SOURCE_DIR}/src)
+llama_test(test-dspark-head)
 
 llama_build_and_test(test-fattn-alloc-route.cpp) # [#64] skips without a GPU backend
 llama_build_and_test(test-fattn-bounded-prefill.cpp) # [#22/#29] forks one child per GGML_CUDA_PREFILL_KV_MIB arm; skips without a GPU backend
@@ -826,7 +835,7 @@ llama_build_and_test(test-ait-format.cpp)
 llama_build_and_test(test-ai4-u2.cpp)
 llama_build_and_test(test-gguf-deprecated-ai.cpp)
 
-if (GGML_CUDA)
+if (GGML_CUDA AND NOT GGML_BACKEND_DL) # test-magic2-v2 links ggml-cuda directly (a MODULE under GGML_BACKEND_DL)
     enable_language(CUDA)
     add_executable(test-magic2-v2 test-magic2-v2.cu)
     target_link_libraries(test-magic2-v2 PRIVATE ggml-base ggml-cuda)

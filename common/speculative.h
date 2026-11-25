@@ -64,6 +64,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
 
 void common_speculative_free(common_speculative * spec);
 
+// INKSPEC_LOG (see speculative.cpp)
+// an accessor, not an extern variable: data exported from a Windows DLL needs dllimport at the use site (LNK2019)
+std::vector<std::vector<float>> & common_inkspec_dft_logits();
+bool common_inkspec_log_on();
+
 struct common_speculative_draft_params {
     // this flag is used to chain the drafts through all the available implementations
     // after the first successful draft from an implementation, we set it
@@ -106,6 +111,12 @@ struct common_speculative_draft_params {
     // copy mode: cap on the lookup tail alone (< 0: none). The server sets it to the recurrent snapshots the
     // target keeps, so a miss inside the tail can always be rolled back in place.
     int32_t n_tail_max = -1;
+
+    // copy-first: cap on a lookup span verified instead of the drafter's block (<= 0: no span for this sequence).
+    // The server sets it to what the context and the request still allow, capped at --spec-copy-first.
+    int32_t n_first_max = -1;
+    // copy-first: history tokens a span may be copied from (the request prompt; < 0: the whole history)
+    int32_t n_first_src = -1;
 
 };
 
