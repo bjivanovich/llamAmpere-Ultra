@@ -937,6 +937,8 @@ struct common_params {
     bool log_json = false;
 
     std::string slot_save_path;
+    std::string qml_weights_path; // Qwen-Memory-Lab (.qmlw) Stage-1 latent router adapter
+    std::string qml_bank_path;    // Qwen-Memory-Lab (.qmem) optional default memory bank
     std::string media_path; // path to directory for loading media files
     bool media_allow_private_urls = false; // allow http(s) media URLs on local or private addresses
 

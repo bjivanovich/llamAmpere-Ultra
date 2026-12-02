@@ -4667,6 +4667,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SLOT_SAVE_PATH"));
     add_opt(common_arg(
+        {"--qml-weights"}, "PATH",
+        "path to Qwen-Memory-Lab (.qmlw) Stage-1 latent gate adapter (default: disabled)",
+        [](common_params & params, const std::string & value) {
+            params.qml_weights_path = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_QML_WEIGHTS"));
+    add_opt(common_arg(
+        {"--qml-bank"}, "PATH",
+        "path to default Qwen-Memory-Lab (.qmem) memory bank for /qml/gate (default: disabled)",
+        [](common_params & params, const std::string & value) {
+            params.qml_bank_path = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_QML_BANK"));
+    add_opt(common_arg(
         {"--media-path"}, "PATH",
         "directory for loading local media files; files can be accessed via file:// URLs using relative paths (default: disabled)",
         [](common_params & params, const std::string & value) {

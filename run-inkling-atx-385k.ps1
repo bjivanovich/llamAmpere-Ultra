@@ -1,7 +1,11 @@
 # Inkling 2 Mini ATX 5.4 bpw - 385,024 ctx (maximo medido para 24 GB, README v0.7.5)
 param (
-    [int]$Port = 8080,
-    [switch]$Mmproj
+    [int]$Port = 18000,
+    [string]$Project = "unme",
+    [int]$RollingWindow = 0,
+    [switch]$Mmproj,
+    [switch]$NoMemory,
+    [switch]$NoQml
 )
 
 # Fork llamAmpere (Ampere): optimizaciones del engine
@@ -22,6 +26,7 @@ if (-not (Test-Path $engine)) {
 $model = "D:\models\Inkling-2-Mini-ATX-NVFP4Q8-5.4bpw.gguf"
 $drafter = "D:\models\Inkling-2-Mini-ATX-Drafter-Q8_0.gguf"
 $mmprojPath = "D:\models\mmproj-Inkling-2-Mini-F16.gguf"
+$qmlWeights = "D:\Latent-Memory-Lab\experiments\results\inkling_l5\adapter_v3_null\inkling-2-mini-l5-prelude-v3-null.qmlw"
 
 Write-Host "==========================================================" -ForegroundColor Cyan
 Write-Host " Inkling 2 Mini ATX 5.4 bpw (385,024 ctx, max 24 GB)" -ForegroundColor Green
@@ -35,25 +40,31 @@ Write-Host "==========================================================" -Foregro
 if (-not (Test-Path $model))   { Write-Host "FALTA el modelo: $model" -ForegroundColor Red; exit 1 }
 if (-not (Test-Path $drafter)) { Write-Host "FALTA el drafter: $drafter" -ForegroundColor Red; exit 1 }
 
-$mmprojArg = @()
+$serverArgs = @(
+    "--preset", "24ink",
+    "-m", $model,
+    "-md", $drafter,
+    "-c", "385024",
+    "-t", "16",
+    "-tb", "8",
+    "--jinja",
+    "--prio", "3",
+    "--cache-prompt",
+    "--ctx-checkpoints", "24",
+    "--checkpoint-min-step", "10240",
+    "--alias", "inkling-2-mini-atx-NVFP4Q8-5.4bpw-385k"
+)
 if ($Mmproj) {
     if (-not (Test-Path $mmprojPath)) { Write-Host "FALTA el mmproj: $mmprojPath" -ForegroundColor Red; exit 1 }
-    $mmprojArg = @("--mmproj", $mmprojPath)
+    $serverArgs += @("--mmproj", $mmprojPath)
 }
 
-& $engine `
-  --preset 24ink `
-  -m $model `
-  -md $drafter `
-  -c 385024 `
-  -t 16 `
-  -tb 8 `
-  --jinja `
-  --prio 3 `
-  --cache-prompt `
-  --ctx-checkpoints 24 `
-  --checkpoint-min-step 10240 `
-  --alias "inkling-2-mini-atx-5.4bpw-385k" `
-  @mmprojArg `
-  --host 127.0.0.1 `
-  --port $Port
+& "$PSScriptRoot\scripts\launch-with-memory.ps1" `
+    -Engine $engine `
+    -ServerArgs $serverArgs `
+    -PublicPort $Port `
+    -QmlWeights $qmlWeights `
+    -Project $Project `
+    -RollingWindow $RollingWindow `
+    -NoMemory:$NoMemory `
+    -NoQml:$NoQml

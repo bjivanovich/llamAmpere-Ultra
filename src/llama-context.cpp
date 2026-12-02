@@ -4981,6 +4981,21 @@ void llama_set_ubatch_rows_callback(llama_context * target, void (*cb)(void * us
     }
 }
 
+void llama_context::set_eval_callback(ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data) {
+    cparams.cb_eval           = cb_eval;
+    cparams.cb_eval_user_data = cb_eval_user_data;
+    gf_res_prev_active        = nullptr;
+    if (sched) {
+        ggml_backend_sched_set_eval_callback(sched.get(), cb_eval, cb_eval_user_data);
+    }
+}
+
+void llama_set_eval_callback(llama_context * ctx, ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data) {
+    if (ctx) {
+        ctx->set_eval_callback(cb_eval, cb_eval_user_data);
+    }
+}
+
 bool llama_mtp_handoff_ready(llama_context * target, int32_t first, int32_t count) {
     return target && target->mtp_handoff_ready(first, count);
 }

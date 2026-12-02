@@ -145,6 +145,9 @@ struct server_routes {
     server_http_context::handler_t post_vmm_sleep;
     server_http_context::handler_t post_vmm_wake;
     server_http_context::handler_t get_vmm_status;
+    // Qwen-Memory-Lab native Stage-1 latent gate
+    server_http_context::handler_t get_qml_status;
+    server_http_context::handler_t post_qml_gate;
 
     // to be used in router mode
     json get_model_info() const;

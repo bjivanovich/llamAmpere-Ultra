@@ -42,6 +42,9 @@ LLAMA_API int llama_mtp_prefill_decode(struct llama_context * draft, struct llam
 LLAMA_API bool llama_mtp_handoff_init(struct llama_context * target);
 LLAMA_API void llama_set_ubatch_rows_callback(struct llama_context * target,
         void (*cb)(void * user, int32_t first, int32_t count), void * user);
+// QML: dynamically attach/detach ggml eval callback around /qml/gate so normal generation keeps CUDA Graphs 100% active.
+LLAMA_API void llama_set_eval_callback(struct llama_context * ctx,
+        ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data);
 LLAMA_API bool llama_mtp_handoff_ready(struct llama_context * target, int32_t first, int32_t count);
 // copy one host row of the staged ubatch without reordering outputs (safe inside the target's decode call)
 LLAMA_API bool llama_mtp_handoff_row(struct llama_context * target, float * dst, int32_t row);

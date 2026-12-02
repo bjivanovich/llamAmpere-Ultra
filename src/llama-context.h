@@ -232,6 +232,7 @@ struct llama_context {
     bool mtp_handoff_row(float * dst, int32_t row) const;
     void mtp_handoff_release();
     void set_ubatch_rows_callback(void (*cb)(void * user, int32_t first, int32_t count), void * user);
+    void set_eval_callback(ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data);
     int mtp_handoff_decode(llama_context & target, llama_batch batch, int32_t first, const float * carry);
     void (*ubatch_rows_cb)(void * user, int32_t first, int32_t count) = nullptr;
     void * ubatch_rows_cb_user = nullptr;

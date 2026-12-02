@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased] - 2026-12-02
+
+### Added
+- **Native Qwen-Memory-Lab (QML) Stage-1 Latent Gate in `llama-server`**:
+  - Added header `tools/server/server-qml.h` implementing binary `.qmlw` adapter loading, `.qmlm` canonical bank caching, and `cb_eval_server_qml` hidden-state capture (F32/F16) supporting single-branch dense/hybrid models (`l_out-{L}`: Qwen3.8-27B, Inkling 2 Mini) and 4-branch Hyper-Connections MoE models (`hc_combine-{L}` with `hc_out-{L}` fallback: Gyro-Coder).
+  - Added opt-in CLI flags `--qml-weights <path.qmlw>` (`LLAMA_ARG_QML_WEIGHTS`) and `--qml-bank <path.qmlm>` (`LLAMA_ARG_QML_BANK`) in `common/common.h` and `common/arg.cpp`.
+  - Added native HTTP endpoints `GET /qml/status` and `POST /qml/gate` (`SERVER_TASK_TYPE_QML_GATE`) in `tools/server/server-task.h`, `tools/server/server-context.h`, `tools/server/server-context.cpp`, and `tools/server/server.cpp`.
+- **CUDA-Graph-Safe Dynamic Eval Callback API (`llama_set_eval_callback`)**:
+  - Added `llama_set_eval_callback(ctx, cb_eval, user_data)` in `src/llama-ext.h`, `src/llama-context.h`, and `src/llama-context.cpp` (`llama_context::set_eval_callback`).
+  - `POST /qml/gate` attaches `cb_eval_server_qml` dynamically ONLY during the single gate forward pass and detaches it (`nullptr`) immediately afterward, preserving 100% CUDA Graph generation speed (`99.7 -> 100.7 tok/s` verified on RTX 3090 with `GGML_CUDA_GRAPH_OPT=1`).
+- **Offline QML Capture & Evaluation Tools**:
+  - Added `tools/qml-capture/` (`llama-qml-capture.exe`) and `tools/qml-eval/` (`llama-qml-eval.exe` with `--qml-hybrid`, `--qml-top-m`, `--qml-slot-threshold`, `--qml-dump-predictions`) registered in `tools/CMakeLists.txt`.
+- **Unified 1-Command / 1-URL Memory Launcher Scripts**:
+  - Added `scripts/launch-with-memory.ps1` and `run-memory-proxy.ps1` to launch `llama-server.exe` on an internal port (`PublicPort + 10000`) behind the QML memory proxy on the user's existing public port (`8080`, `8085`, `18000`), with graceful `Ctrl+C` flush before GPU shutdown.
+  - Updated all 7 model launchers (`run-atx-swift-27b.ps1`, `run-cyber-atx-27b.ps1`, `run-gyro-coder.ps1`, `run-inkling-abliterated-385k.ps1`, `run-inkling-atx-262k.ps1`, `run-inkling-atx-385k.ps1`, `run-inkling-atx-614k.ps1`) to prefer `build-sm86\bin\Release\llama-server.exe` and expose `-Project`, `-RollingWindow` (default `0` = disabled), `-NoMemory`, and `-NoQml`.
+
+### Fixed
+- **Gyro-Coder MoE Hadamard Metadata Compatibility**:
+  - Updated `src/llama-model.cpp` to handle optional `prism.hadamard` rotation metadata safely during model load/evaluation.
+
+---
+
 ## [0.7.2] - 2026-11-10
 
 ### Added

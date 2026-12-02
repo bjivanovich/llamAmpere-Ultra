@@ -1,14 +1,18 @@
 param (
     [ValidateSet("5.4", "4.4")]
     [string]$Bpw = "5.4",
-    [int]$Port = 8080,
-    [switch]$Mmproj
+    [int]$Port = 18000,
+    [string]$Project = "unme",
+    [int]$RollingWindow = 0,
+    [switch]$NoMemory,
+    [switch]$NoQml
 )
 
 # Fork llamAmpere (Ampere): optimizaciones del engine
 $env:GGML_Q8_TURBO3_MMA_FUSED = "1"
 $env:GGML_CUDA_GRAPH_OPT = "1"
 $env:GGML_CUDA_FA_I8QK = "1"
+
 # Decodificacion especulativa (drafter DSpark)
 $env:LLAMA_SPEC_CHAIN = "1"
 $env:LLAMA_SPEC_CHAIN_SAMPLED = "1"
@@ -25,39 +29,46 @@ if ($Bpw -eq "5.4") {
 } else {
     $model = "D:\models\Inkling-2-Mini-ATX-AI4-4.4bpw.gguf"
 }
+
 $drafter = "D:\models\Inkling-2-Mini-ATX-Drafter-Q8_0.gguf"
 $mmprojPath = "D:\models\mmproj-Inkling-2-Mini-F16.gguf"
+$qmlWeights = "D:\Latent-Memory-Lab\experiments\results\inkling_l5\adapter_v3_null\inkling-2-mini-l5-prelude-v3-null.qmlw"
 
 Write-Host "==========================================================" -ForegroundColor Cyan
 Write-Host " Inkling 2 Mini ATX $Bpw bpw (262,144 ctx, default 24ink)" -ForegroundColor Green
 Write-Host " Hardware: RTX 3090 (24GB VRAM) - modelo completo en GPU" -ForegroundColor Yellow
 Write-Host " Modelo  : $model" -ForegroundColor White
 Write-Host " Drafter : $drafter" -ForegroundColor White
+Write-Host " MMProj  : $mmprojPath" -ForegroundColor White
 Write-Host " KV: sjkvarn4/sjkvarn4 (preset 24ink) | Puerto: $Port" -ForegroundColor Magenta
 Write-Host "==========================================================" -ForegroundColor Cyan
 
-if (-not (Test-Path $model))   { Write-Host "FALTA el modelo: $model" -ForegroundColor Red; exit 1 }
-if (-not (Test-Path $drafter)) { Write-Host "FALTA el drafter: $drafter" -ForegroundColor Red; exit 1 }
+if (-not (Test-Path $model))      { Write-Host "FALTA el modelo: $model" -ForegroundColor Red; exit 1 }
+if (-not (Test-Path $drafter))    { Write-Host "FALTA el drafter: $drafter" -ForegroundColor Red; exit 1 }
+if (-not (Test-Path $mmprojPath)) { Write-Host "FALTA el mmproj: $mmprojPath" -ForegroundColor Red; exit 1 }
 
-$mmprojArg = @()
-if ($Mmproj) {
-    if (-not (Test-Path $mmprojPath)) { Write-Host "FALTA el mmproj: $mmprojPath" -ForegroundColor Red; exit 1 }
-    $mmprojArg = @("--mmproj", $mmprojPath)
-}
+$serverArgs = @(
+    "--preset", "24ink",
+    "-m", $model,
+    "-md", $drafter,
+    "-c", "262144",
+    "-t", "16",
+    "-tb", "8",
+    "--jinja",
+    "--prio", "3",
+    "--cache-prompt",
+    "--ctx-checkpoints", "24",
+    "--checkpoint-min-step", "10240",
+    "--alias", "inkling-2-mini-atx-${Bpw}bpw-262k",
+    "--mmproj", $mmprojPath
+)
 
-& $engine `
-  --preset 24ink `
-  -m $model `
-  -md $drafter `
-  -c 262144 `
-  -t 16 `
-  -tb 8 `
-  --jinja `
-  --prio 3 `
-  --cache-prompt `
-  --ctx-checkpoints 24 `
-  --checkpoint-min-step 10240 `
-  --alias "inkling-2-mini-atx-${Bpw}bpw-262k" `
-  @mmprojArg `
-  --host 127.0.0.1 `
-  --port $Port
+& "$PSScriptRoot\scripts\launch-with-memory.ps1" `
+    -Engine $engine `
+    -ServerArgs $serverArgs `
+    -PublicPort $Port `
+    -QmlWeights $qmlWeights `
+    -Project $Project `
+    -RollingWindow $RollingWindow `
+    -NoMemory:$NoMemory `
+    -NoQml:$NoQml

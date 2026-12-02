@@ -258,6 +258,9 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/vmm/sleep",                ex_wrapper(routes.post_vmm_sleep));
     ctx_http.post("/vmm/wake",                 ex_wrapper(routes.post_vmm_wake));
     ctx_http.get ("/vmm/status",               ex_wrapper(routes.get_vmm_status));
+    // Qwen-Memory-Lab native Stage-1 latent gate
+    ctx_http.get ("/qml/status",               ex_wrapper(routes.get_qml_status));
+    ctx_http.post("/qml/gate",                 ex_wrapper(routes.post_qml_gate));
 
     // Google Cloud Platform (Vertex AI) compat
     ctx_http.register_gcp_compat();
@@ -588,6 +591,8 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     routes.post_lora_adapters          = models_routes->proxy_post;
     routes.get_slots                   = models_routes->proxy_get;
     routes.post_slots                  = models_routes->proxy_post;
+    routes.get_qml_status              = models_routes->proxy_get;
+    routes.post_qml_gate               = models_routes->proxy_post;
 
     // custom routes for router
     routes.get_props                   = models_routes->get_router_props;

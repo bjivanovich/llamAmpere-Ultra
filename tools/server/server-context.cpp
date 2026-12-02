@@ -7,6 +7,7 @@
 #include "server-loop-guard.h"
 #include "server-common.h"
 #include "server-decision.h"
+#include "server-qml.h"
 #include "server-http.h"
 #include "server-task.h"
 #include "server-queue.h"
@@ -1939,6 +1940,7 @@ public:
     }
 
     server_decision_context decision;
+    server_qml_state        qml_state;
 
     server_queue    queue_tasks;
     server_response queue_results;
@@ -2581,6 +2583,28 @@ private:
         {
             params_base.load_progress_callback = load_progress_callback;
             params_base.load_progress_callback_user_data = &load_progress_text;
+        }
+
+        // Qwen-Memory-Lab native Stage-1 latent gate hook (opt-in via --qml-weights).
+        // NOTE: Do NOT attach cb_eval permanently at init; attach dynamically ONLY during /qml/gate
+        // via llama_set_eval_callback() so normal generation keeps CUDA Graphs 100% enabled!
+        if (!params_base.qml_weights_path.empty()) {
+            if (qml_state.load_weights(params_base.qml_weights_path)) {
+                qml_state.default_bank_path = params_base.qml_bank_path;
+                if (!qml_state.default_bank_path.empty()) {
+                    qml_state.get_or_load_bank(qml_state.default_bank_path);
+                }
+                SRV_INF("[QML] loaded native Stage-1 gate adapter (CUDA-Graph-safe dynamic cb_eval): %s (layer=%d, d_model=%u, d_c=%u, branches=%u, tensor=%s)\n",
+                        qml_state.weights_path.c_str(),
+                        qml_state.hdr.query_layer,
+                        qml_state.hdr.d_model,
+                        qml_state.hdr.d_c,
+                        qml_state.hdr.num_branches,
+                        qml_state.query_tensor_primary.c_str());
+            } else {
+                SRV_ERR("[QML] failed to load --qml-weights file: %s\n", params_base.qml_weights_path.c_str());
+                return false;
+            }
         }
 
         try {
@@ -5614,6 +5638,102 @@ private:
                     res->id       = task.id;
                     res->id_slot  = id_slot;
                     res->n_erased = n_erased;
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_QML_GATE:
+                {
+                    if (!qml_state.loaded) {
+                        send_error(task, "QML adapter not loaded (start llama-server with --qml-weights)", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    stop_warm_slots("qml gate");
+                    server_slot * slot = get_slot_by_id(0);
+                    if (slot == nullptr) {
+                        send_error(task, "No inference slot available for QML gate", ERROR_TYPE_SERVER);
+                        break;
+                    }
+                    if (slot->is_processing()) {
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+
+                    const int64_t t_start = ggml_time_us();
+                    const std::string prompt_text = task.qml_gate.query;
+                    llama_tokens q_toks = common_tokenize(vocab, prompt_text, add_bos_token, true);
+                    if (q_toks.empty()) {
+                        send_error(task, "Empty query for /qml/gate", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    const size_t max_q = (size_t) std::max<int32_t>(1, std::min<int32_t>(params_base.n_batch, n_ctx) - 4);
+                    if (q_toks.size() > max_q) {
+                        q_toks.resize(max_q);
+                    }
+                    const int32_t Q = (int32_t) q_toks.size();
+
+                    slot->prompt_clear();
+                    llama_batch qb = llama_batch_init(Q, 0, 1);
+                    for (int32_t i = 0; i < Q; ++i) {
+                        common_batch_add(qb, q_toks[(size_t) i], i, { slot->id }, i == Q - 1);
+                    }
+
+                    qml_state.begin_capture(Q, Q - 1);
+                    llama_set_eval_callback(ctx_tgt, cb_eval_server_qml, &qml_state);
+                    const int rc = llama_decode(ctx_tgt, qb);
+                    llama_set_eval_callback(ctx_tgt, nullptr, nullptr);
+                    qml_state.end_capture();
+                    llama_batch_free(qb);
+                    slot->prompt_clear();
+
+                    const double capture_ms = (double) (ggml_time_us() - t_start) / 1000.0;
+                    if (rc != 0 || !qml_state.captured) {
+                        send_error(
+                            task,
+                            string_format("QML gate capture failed (rc=%d, captured=%d, tensor=%s)",
+                                          rc, qml_state.captured ? 1 : 0, qml_state.query_tensor_primary.c_str()),
+                            ERROR_TYPE_SERVER
+                        );
+                        break;
+                    }
+
+                    const std::vector<float> q_hat = qml_state.project_query();
+                    json payload = {
+                        {"ok",           true},
+                        {"query_layer",  qml_state.hdr.query_layer},
+                        {"d_model",      qml_state.hdr.d_model},
+                        {"d_c",          qml_state.hdr.d_c},
+                        {"num_branches", qml_state.hdr.num_branches},
+                        {"attn_scale",   qml_state.hdr.attn_scale},
+                        {"null_logit",   qml_state.hdr.null_logit},
+                        {"n_tokens",     Q},
+                        {"capture_ms",   capture_ms},
+                    };
+                    if (task.qml_gate.return_query_vec) {
+                        payload["q_hat"] = q_hat;
+                    }
+
+                    const std::string eff_bank = !task.qml_gate.bank_path.empty()
+                        ? task.qml_gate.bank_path
+                        : qml_state.default_bank_path;
+                    const auto * bank_ptr = qml_state.get_or_load_bank(eff_bank);
+                    if (bank_ptr != nullptr) {
+                        const auto rr = qml_state.route_with_bank(q_hat, *bank_ptr, task.qml_gate.top_k);
+                        payload["bank_loaded"] = rr.valid;
+                        payload["bank_slots"]  = rr.num_slots;
+                        payload["null_prob"]   = rr.null_prob;
+                        payload["best_slot"]   = rr.best_slot;
+                        payload["best_prob"]   = rr.best_prob;
+                        json top_arr = json::array();
+                        for (const auto & kv : rr.top_slots) {
+                            top_arr.push_back({{"slot", kv.first}, {"prob", kv.second}});
+                        }
+                        payload["top_slots"] = top_arr;
+                    } else {
+                        payload["bank_loaded"] = false;
+                    }
+
+                    auto res = std::make_unique<server_task_result_qml>();
+                    res->id   = task.id;
+                    res->data = std::move(payload);
                     queue_results.send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_GET_LORA:
@@ -10410,6 +10530,54 @@ void server_routes::init_routes() {
         res->ok({
             {"is_sleeping", queue_tasks.is_sleeping()}
         });
+        return res;
+    };
+
+    this->get_qml_status = [this](const server_http_req &) {
+        auto res = create_response(true);
+        const auto & qs = ctx_server.qml_state;
+        res->ok({
+            {"loaded",       qs.loaded},
+            {"weights_path", qs.weights_path},
+            {"bank_path",    qs.default_bank_path},
+            {"query_layer",  qs.loaded ? qs.hdr.query_layer : -1},
+            {"d_model",      qs.loaded ? qs.hdr.d_model : 0},
+            {"d_c",          qs.loaded ? qs.hdr.d_c : 0},
+            {"num_branches", qs.loaded ? qs.hdr.num_branches : 0},
+            {"attn_scale",   qs.loaded ? qs.hdr.attn_scale : 0.0f},
+            {"null_logit",   qs.loaded ? qs.hdr.null_logit : 0.0f},
+            {"query_tensor", qs.query_tensor_primary},
+        });
+        return res;
+    };
+
+    this->post_qml_gate = [this](const server_http_req & req) {
+        auto res = create_response();
+        const json body = json::parse(req.body);
+        const std::string query = body.value("query", "");
+        if (query.empty()) {
+            res->error(format_error_response("Missing 'query' field", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_QML_GATE);
+            task.id = rd.get_new_id();
+            task.qml_gate.query            = query;
+            task.qml_gate.bank_path        = body.value("bank_path", "");
+            task.qml_gate.top_k            = body.value("top_k", 5);
+            task.qml_gate.return_query_vec = body.value("return_query_vec", false);
+            rd.post_task(std::move(task));
+        }
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        res->ok(result->to_json());
         return res;
     };
 }
