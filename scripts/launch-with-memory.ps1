@@ -19,6 +19,9 @@ param (
     [int]$AutosaveTurns = 8,
     [int]$AutosaveTokens = 6000,
     [int]$RollingWindow = 0,
+    [string]$UncertaintyProbe = "",
+    [double]$AdaptiveTier3Threshold = 0.0,
+    [int]$AdaptiveTier3Window = 12,
     [switch]$NoMemory,
     [switch]$NoQml
 )
@@ -78,6 +81,12 @@ if ($RollingWindow -gt 0) {
 if (-not $NoQml -and $QmlWeights -and (Test-Path $QmlWeights)) {
     Write-Host " Gate C++: ON ($QmlWeights)" -ForegroundColor Cyan
 }
+if (-not $NoQml -and $UncertaintyProbe -and (Test-Path $UncertaintyProbe)) {
+    Write-Host " Sonda   : ADR-003 ON ($UncertaintyProbe)" -ForegroundColor Cyan
+}
+if ($AdaptiveTier3Threshold -gt 0.0) {
+    Write-Host " Tier-3  : Adaptativo ON (H > $AdaptiveTier3Threshold, ventana $AdaptiveTier3Window tok)" -ForegroundColor Magenta
+}
 Write-Host " Motor   : interno en 127.0.0.1:$internalPort | Log: $errLog" -ForegroundColor DarkGray
 Write-Host " Cierre  : Ctrl+C guarda buffer pendiente y apaga la GPU" -ForegroundColor DarkGray
 Write-Host "==========================================================" -ForegroundColor Cyan
@@ -133,6 +142,14 @@ try {
     )
     if ($NoQml) {
         $proxyArgs += "--disable-native-gate"
+    } elseif ($UncertaintyProbe -and (Test-Path $UncertaintyProbe)) {
+        $proxyArgs += @("--uncertainty-probe", $UncertaintyProbe)
+    }
+    if ($AdaptiveTier3Threshold -gt 0.0) {
+        $proxyArgs += @(
+            "--adaptive-tier3-threshold", "$AdaptiveTier3Threshold",
+            "--adaptive-tier3-window", "$AdaptiveTier3Window"
+        )
     }
     & $pythonExe @proxyArgs
 }

@@ -3,7 +3,10 @@ param (
     [string]$Project = "unme",
     [int]$RollingWindow = 0,
     [switch]$NoMemory,
-    [switch]$NoQml
+    [switch]$NoQml,
+    [switch]$UseUncertaintyProbe,
+    [double]$AdaptiveTier3Threshold = 0.0,
+    [int]$AdaptiveTier3Window = 12
 )
 
 $env:LLAMA_MOE_ARENA = "off"
@@ -64,4 +67,7 @@ $serverArgs += @(
     -Project $Project `
     -RollingWindow $RollingWindow `
     -NoMemory:$NoMemory `
+    -UncertaintyProbe $(if ($UseUncertaintyProbe) { "D:\Latent-Memory-Lab\experiments\results\adr003_uncertainty_probe\probes\uncertainty_probe_gyro.json" } else { "" }) `
+    -AdaptiveTier3Threshold $AdaptiveTier3Threshold `
+    -AdaptiveTier3Window $AdaptiveTier3Window `
     -NoQml:$NoQml
