@@ -1,4 +1,5 @@
 #include "server-context.h"
+#include "server-qml.h"
 #include "server-mmproj-lock.h"
 #include "host-prof.h"
 #include <atomic>
@@ -4177,6 +4178,9 @@ public:
     }
 
     server_decision_context decision;
+    server_qml_state        qml_state;
+    server_sthiti_state     sthiti_state;
+    std::mutex qml_status_mutex;
 
     server_queue    queue_tasks;
     server_response queue_results;
@@ -4211,9 +4215,7 @@ public:
     ~server_context_impl() {
         stall_watch_stop();
 
-        if (!sleeping) {
-            // destroy() is already called when entering sleeping state
-            // we don't call it again here to avoid double free
+        if (!sleeping || vmm_suspended) {
             destroy();
         }
     }
@@ -4531,6 +4533,7 @@ private:
     std::set<std::string> model_tags;    // informational tags
 
     bool sleeping = false;
+    bool vmm_suspended = false;
     uint64_t skipped_spec_state_rounds = 0;
 
     int64_t t_last_load_progress_ms = 0;
@@ -4910,12 +4913,36 @@ private:
             keep_warm_stop();
             keep_warm_pending = false;
             prompt_cache_flush();
-            destroy();
+            if (ctx_tgt) {
+                llama_synchronize(ctx_tgt);
+            }
+            if (ctx_dft && ctx_dft != ctx_tgt) {
+                llama_synchronize(ctx_dft);
+            }
+            const bool slept_target = llama_model_sleep(model_tgt);
+            const bool slept_draft = model_dft != model_tgt && llama_model_sleep(model_dft);
+            vmm_suspended = slept_target || slept_draft;
+            if (!vmm_suspended) {
+                destroy();
+            }
         } else {
             SRV_INF("%s", "server is exiting sleeping state\n");
-            if (!load_model(params_base)) {
-                GGML_ABORT("failed to reload model after sleeping");
+            const bool target_ready = vmm_suspended && model_tgt && llama_model_wake(model_tgt);
+            const bool draft_ready = !model_dft || model_dft == model_tgt || llama_model_wake(model_dft);
+            if (target_ready && draft_ready) {
+                SRV_INF("%s", "server: resumed VMM weights from host memory\n");
+                if (callback_state) {
+                    callback_state(SERVER_STATE_READY, {});
+                }
+            } else {
+                if (vmm_suspended) {
+                    destroy();
+                }
+                if (!load_model(params_base)) {
+                    GGML_ABORT("failed to reload model after sleeping");
+                }
             }
+            vmm_suspended = false;
         }
         sleeping = new_state;
     }
@@ -5456,6 +5483,26 @@ private:
         {
             params_base.load_progress_callback = load_progress_callback;
             params_base.load_progress_callback_user_data = &load_progress_text;
+        }
+
+        if (!params_base.qml_weights_path.empty()) {
+            std::lock_guard<std::mutex> lock(qml_status_mutex);
+            if (qml_state.load_weights(params_base.qml_weights_path)) {
+                qml_state.default_bank_path = params_base.qml_bank_path;
+                if (!qml_state.default_bank_path.empty()) {
+                    qml_state.get_or_load_bank(qml_state.default_bank_path);
+                }
+                SRV_INF("[QML] loaded native Stage-1 gate adapter (CUDA-Graph-safe dynamic cb_eval): %s (layer=%d, d_model=%u, d_c=%u, branches=%u, tensor=%s)\n",
+                        qml_state.weights_path.c_str(),
+                        qml_state.hdr.query_layer,
+                        qml_state.hdr.d_model,
+                        qml_state.hdr.d_c,
+                        qml_state.hdr.num_branches,
+                        qml_state.query_tensor_primary.c_str());
+            } else {
+                SRV_ERR("[QML] failed to load --qml-weights file: %s\n", params_base.qml_weights_path.c_str());
+                return false;
+            }
         }
 
         if (params_base.endpoint_experts) {
@@ -11353,6 +11400,296 @@ private:
                     res->id       = task.id;
                     res->id_slot  = replica_id >= 0 ? (slot_id_offset + id_slot) : id_slot;
                     res->n_erased = n_erased;
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_QML_GATE:
+                {
+                    if (!qml_state.loaded) {
+                        send_error(task, "QML adapter not loaded (start llama-server with --qml-weights)", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    stop_warm_slots("qml gate", server_warm_stagger::STOP_NEW_REQUEST);
+                    server_slot * slot = get_slot_by_id(0);
+                    if (slot == nullptr) {
+                        send_error(task, "No inference slot available for QML gate", ERROR_TYPE_SERVER);
+                        break;
+                    }
+                    if (slot->is_processing()) {
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+
+                    const int64_t t_start = ggml_time_us();
+                    const std::string prompt_text = task.qml_gate.query;
+                    llama_tokens q_toks = common_tokenize(vocab, prompt_text, add_bos_token, true);
+                    if (q_toks.empty()) {
+                        send_error(task, "Empty query for /qml/gate", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    const size_t max_q = (size_t) std::max<int32_t>(1, std::min<int32_t>(params_base.n_batch, n_ctx) - 4);
+                    if (q_toks.size() > max_q) {
+                        q_toks.resize(max_q);
+                    }
+                    const int32_t Q = (int32_t) q_toks.size();
+
+                    slot->prompt_clear();
+                    llama_batch qb = llama_batch_init(Q, 0, 1);
+                    for (int32_t i = 0; i < Q; ++i) {
+                        common_batch_add(qb, q_toks[(size_t) i], i, { slot->id }, i == Q - 1);
+                    }
+
+                    qml_state.begin_capture(Q, Q - 1);
+                    llama_set_eval_callback(ctx_tgt, cb_eval_server_qml, &qml_state);
+                    const int rc = llama_decode(ctx_tgt, qb);
+                    llama_set_eval_callback(ctx_tgt, params_base.cb_eval, params_base.cb_eval_user_data);
+                    qml_state.end_capture();
+                    llama_batch_free(qb);
+                    slot->prompt_clear();
+
+                    const double capture_ms = (double) (ggml_time_us() - t_start) / 1000.0;
+                    if (rc != 0 || !qml_state.captured) {
+                        send_error(
+                            task,
+                            string_format("QML gate capture failed (rc=%d, captured=%d, tensor=%s)",
+                                          rc, qml_state.captured ? 1 : 0, qml_state.query_tensor_primary.c_str()),
+                            ERROR_TYPE_SERVER
+                        );
+                        break;
+                    }
+
+                    const std::vector<float> q_hat = qml_state.project_query();
+                    json payload = {
+                        {"ok",           true},
+                        {"query_layer",  qml_state.hdr.query_layer},
+                        {"d_model",      qml_state.hdr.d_model},
+                        {"d_c",          qml_state.hdr.d_c},
+                        {"num_branches", qml_state.hdr.num_branches},
+                        {"attn_scale",   qml_state.hdr.attn_scale},
+                        {"null_logit",   qml_state.hdr.null_logit},
+                        {"n_tokens",     Q},
+                        {"capture_ms",   capture_ms},
+                    };
+                    if (task.qml_gate.return_query_vec) {
+                        payload["q_hat"] = q_hat;
+                    }
+
+                    const std::string eff_bank = !task.qml_gate.bank_path.empty()
+                        ? task.qml_gate.bank_path
+                        : qml_state.default_bank_path;
+                    const auto * bank_ptr = qml_state.get_or_load_bank(eff_bank);
+                    if (bank_ptr != nullptr) {
+                        const auto rr = qml_state.route_with_bank(q_hat, *bank_ptr, task.qml_gate.top_k);
+                        payload["bank_loaded"] = rr.valid;
+                        payload["bank_slots"]  = rr.num_slots;
+                        payload["null_prob"]   = rr.null_prob;
+                        payload["best_slot"]   = rr.best_slot;
+                        payload["best_prob"]   = rr.best_prob;
+                        json top_arr = json::array();
+                        for (const auto & kv : rr.top_slots) {
+                            top_arr.push_back({{"slot", kv.first}, {"prob", kv.second}});
+                        }
+                        payload["top_slots"] = top_arr;
+                    } else {
+                        payload["bank_loaded"] = false;
+                    }
+
+                    auto res = std::make_unique<server_task_result_qml>();
+                    res->id   = task.id;
+                    res->data = std::move(payload);
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_STHITI_LOAD:
+                {
+                    const json & p = task.sthiti_payload;
+                    const int32_t lyr        = p.value("layer", -1);
+                    const int32_t loop_pass  = p.value("target_loop_pass", 0);
+                    const uint32_t branches  = (uint32_t) std::max<int32_t>(1, p.value("num_branches", 1));
+                    const std::string where  = p.value("where", "opt");
+
+                    std::vector<server_sthiti_lesson> items;
+                    if (p.contains("lessons") && p["lessons"].is_array()) {
+                        for (const auto & lj : p["lessons"]) {
+                            server_sthiti_lesson item;
+                            item.g  = lj.value("g", 1.0f);
+                            item.c  = lj.value("c", 0.0f);
+                            item.cp = lj.value("cp", 0.0f);
+                            item.cf = lj.value("cf", 0.0f);
+                            if (lj.contains("w") && lj["w"].is_array()) {
+                                item.w = lj["w"].get<std::vector<float>>();
+                            }
+                            if (lj.contains("d") && lj["d"].is_array()) {
+                                item.d = lj["d"].get<std::vector<float>>();
+                            }
+                            if (lj.contains("wp") && lj["wp"].is_array()) {
+                                item.wp = lj["wp"].get<std::vector<float>>();
+                            }
+                            if (lj.contains("wf") && lj["wf"].is_array()) {
+                                item.wf = lj["wf"].get<std::vector<float>>();
+                            }
+                            if (!item.w.empty() && item.w.size() == item.d.size()) {
+                                items.push_back(std::move(item));
+                            }
+                        }
+                    }
+
+                    std::lock_guard<std::mutex> lock(qml_status_mutex);
+                    sthiti_state.set_lessons(lyr, loop_pass, branches, where, std::move(items));
+                    SRV_INF("[STHITI] loaded %zu lessons (layer=%d, loop_pass=%d, d_model=%u, tensor=%s)\n",
+                            sthiti_state.lessons.size(),
+                            sthiti_state.layer,
+                            sthiti_state.target_loop_pass,
+                            sthiti_state.d_model,
+                            sthiti_state.target_tensor_primary.c_str());
+
+                    auto res = std::make_unique<server_task_result_qml>();
+                    res->id = task.id;
+                    res->data = {
+                        {"ok",               true},
+                        {"loaded",           sthiti_state.loaded},
+                        {"num_lessons",      sthiti_state.lessons.size()},
+                        {"layer",            sthiti_state.layer},
+                        {"target_loop_pass", sthiti_state.target_loop_pass},
+                        {"d_model",          sthiti_state.d_model},
+                        {"where",            sthiti_state.where},
+                        {"tensor",           sthiti_state.target_tensor_primary},
+                    };
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_STHITI_EVAL:
+                {
+                    stop_warm_slots("sthiti eval", server_warm_stagger::STOP_NEW_REQUEST);
+                    server_slot * slot = get_slot_by_id(0);
+                    if (slot == nullptr) {
+                        send_error(task, "No inference slot available for Sthiti eval", ERROR_TYPE_SERVER);
+                        break;
+                    }
+                    if (slot->is_processing()) {
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+
+                    const int64_t t_start = ggml_time_us();
+                    const json & p = task.sthiti_payload;
+
+                    llama_tokens q_toks;
+                    if (p.contains("tokens") && p["tokens"].is_array() && !p["tokens"].empty()) {
+                        for (const auto & tv : p["tokens"]) {
+                            q_toks.push_back((llama_token) tv.get<int32_t>());
+                        }
+                    } else {
+                        const std::string prompt_text = p.value("prompt", "");
+                        if (prompt_text.empty()) {
+                            send_error(task, "Missing 'tokens' or 'prompt' for /qml/sthiti/eval", ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                        const bool use_bos = p.value("add_bos", add_bos_token);
+                        q_toks = common_tokenize(vocab, prompt_text, use_bos, true);
+                    }
+                    if (q_toks.empty()) {
+                        send_error(task, "Empty token sequence for /qml/sthiti/eval", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    const size_t max_q = (size_t) std::max<int32_t>(1, std::min<int32_t>(params_base.n_batch, n_ctx) - 4);
+                    if (q_toks.size() > max_q) {
+                        q_toks.resize(max_q);
+                    }
+                    const int32_t Q = (int32_t) q_toks.size();
+
+                    std::vector<int64_t> opt_positions;
+                    if (p.contains("option_positions") && p["option_positions"].is_array()) {
+                        for (const auto & pv : p["option_positions"]) {
+                            opt_positions.push_back(pv.get<int64_t>());
+                        }
+                    }
+                    std::vector<int32_t> code_ids;
+                    if (p.contains("code_token_ids") && p["code_token_ids"].is_array()) {
+                        for (const auto & cv : p["code_token_ids"]) {
+                            code_ids.push_back(cv.get<int32_t>());
+                        }
+                    } else if (p.contains("option_codes") && p["option_codes"].is_array()) {
+                        for (const auto & cs : p["option_codes"]) {
+                            const auto toks = common_tokenize(vocab, cs.get<std::string>(), false, true);
+                            if (!toks.empty()) {
+                                code_ids.push_back((int32_t) toks[0]);
+                            }
+                        }
+                    }
+
+                    const bool do_apply        = p.value("apply_lessons", true);
+                    const bool do_capture      = p.value("capture_states", false);
+                    const float gamma_scale    = p.value("gamma_scale", 1.0f);
+                    const int32_t lyr_override = p.value("layer", -1);
+                    const int32_t lp_override  = p.value("target_loop_pass", -1);
+
+                    slot->prompt_clear();
+                    llama_batch qb = llama_batch_init(Q, 0, 1);
+                    for (int32_t i = 0; i < Q; ++i) {
+                        common_batch_add(qb, q_toks[(size_t) i], i, { slot->id }, i == Q - 1);
+                    }
+
+                    sthiti_state.begin_eval(Q, opt_positions, do_apply, do_capture, gamma_scale, lyr_override, lp_override);
+                    if (sthiti_state.active) {
+                        llama_set_eval_callback(ctx_tgt, cb_eval_server_sthiti, &sthiti_state);
+                    }
+                    const int rc = llama_decode(ctx_tgt, qb);
+                    if (sthiti_state.active) {
+                        llama_set_eval_callback(ctx_tgt, params_base.cb_eval, params_base.cb_eval_user_data);
+                    }
+                    sthiti_state.end_eval();
+
+                    std::vector<float> option_logits;
+                    std::vector<float> option_probs;
+                    if (rc == 0 && !code_ids.empty()) {
+                        const float * logits_ptr = llama_get_logits_ith(ctx_tgt, Q - 1);
+                        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+                        if (logits_ptr != nullptr && n_vocab > 0) {
+                            option_logits.reserve(code_ids.size());
+                            float max_l = -std::numeric_limits<float>::infinity();
+                            for (int32_t cid : code_ids) {
+                                const float lv = (cid >= 0 && cid < n_vocab) ? logits_ptr[cid] : -1e9f;
+                                option_logits.push_back(lv);
+                                max_l = std::max(max_l, lv);
+                            }
+                            option_probs.resize(code_ids.size(), 0.0f);
+                            double sum_e = 0.0;
+                            for (size_t i = 0; i < option_logits.size(); ++i) {
+                                option_probs[i] = std::exp(option_logits[i] - max_l);
+                                sum_e += option_probs[i];
+                            }
+                            const float inv_s = (float) (1.0 / std::max(sum_e, 1e-12));
+                            for (float & v : option_probs) {
+                                v *= inv_s;
+                            }
+                        }
+                    }
+
+                    llama_batch_free(qb);
+                    slot->prompt_clear();
+
+                    const double eval_ms = (double) (ggml_time_us() - t_start) / 1000.0;
+                    if (rc != 0) {
+                        send_error(task, string_format("Sthiti eval decode failed (rc=%d)", rc), ERROR_TYPE_SERVER);
+                        break;
+                    }
+
+                    json payload = {
+                        {"ok",             true},
+                        {"n_tokens",       Q},
+                        {"injected",       sthiti_state.injected},
+                        {"captured",       sthiti_state.captured},
+                        {"layer",          sthiti_state.eval_layer_override},
+                        {"tensor",         sthiti_state.eval_tensor_primary},
+                        {"eval_ms",        eval_ms},
+                        {"option_logits",  option_logits},
+                        {"option_probs",   option_probs},
+                    };
+                    if (do_capture && sthiti_state.captured) {
+                        payload["states"] = sthiti_state.captured_states;
+                    }
+
+                    auto res = std::make_unique<server_task_result_qml>();
+                    res->id   = task.id;
+                    res->data = std::move(payload);
                     queue_results.send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_GET_LORA:
@@ -19953,6 +20290,130 @@ void server_routes::init_routes() {
         }
 
         GGML_ASSERT(dynamic_cast<server_task_result_apply_lora*>(result.get()) != nullptr);
+        res->ok(result->to_json());
+        return res;
+    };
+
+    this->post_vmm_sleep = [this](const server_http_req &) {
+        auto res = create_response(true);
+        if (!queue_tasks.request_sleep_and_wait()) {
+            res->error(format_error_response("Server is shutting down", ERROR_TYPE_SERVER));
+            return res;
+        }
+        res->ok({{"status", "sleeping"}, {"is_sleeping", true}});
+        return res;
+    };
+
+    this->post_vmm_wake = [this](const server_http_req &) {
+        auto res = create_response(true);
+        queue_tasks.wait_until_no_sleep();
+        queue_tasks.release_inflight();
+        res->ok({{"status", "awake"}, {"is_sleeping", false}});
+        return res;
+    };
+
+    this->get_vmm_status = [this](const server_http_req &) {
+        auto res = create_response(true);
+        res->ok({
+            {"is_sleeping", queue_tasks.is_sleeping()}
+        });
+        return res;
+    };
+
+    this->get_qml_status = [this](const server_http_req &) {
+        auto res = create_response(true);
+        std::lock_guard<std::mutex> lock(ctx_server.qml_status_mutex);
+        const auto & qs = ctx_server.qml_state;
+        const auto & ss = ctx_server.sthiti_state;
+        res->ok({
+            {"loaded",          qs.loaded},
+            {"weights_path",    qs.weights_path},
+            {"bank_path",       qs.default_bank_path},
+            {"query_layer",     qs.loaded ? qs.hdr.query_layer : -1},
+            {"d_model",         qs.loaded ? qs.hdr.d_model : 0},
+            {"d_c",             qs.loaded ? qs.hdr.d_c : 0},
+            {"num_branches",    qs.loaded ? qs.hdr.num_branches : 0},
+            {"attn_scale",      qs.loaded ? qs.hdr.attn_scale : 0.0f},
+            {"null_logit",      qs.loaded ? qs.hdr.null_logit : 0.0f},
+            {"query_tensor",    qs.query_tensor_primary},
+            {"sthiti_loaded",   ss.loaded},
+            {"sthiti_layer",    ss.layer},
+            {"sthiti_lessons",  ss.lessons.size()},
+            {"sthiti_d_model",  ss.d_model},
+        });
+        return res;
+    };
+
+    this->post_qml_gate = [this](const server_http_req & req) {
+        auto res = create_response();
+        const json body = json::parse(req.body);
+        const std::string query = body.value("query", "");
+        if (query.empty()) {
+            res->error(format_error_response("Missing 'query' field", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_QML_GATE);
+            task.id = rd.get_new_id();
+            task.qml_gate.query            = query;
+            task.qml_gate.bank_path        = body.value("bank_path", "");
+            task.qml_gate.top_k            = body.value("top_k", 5);
+            task.qml_gate.return_query_vec = body.value("return_query_vec", false);
+            rd.post_task(std::move(task));
+        }
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        res->ok(result->to_json());
+        return res;
+    };
+
+    this->post_sthiti_load = [this](const server_http_req & req) {
+        auto res = create_response();
+        const json body = json::parse(req.body);
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_STHITI_LOAD);
+            task.id = rd.get_new_id();
+            task.sthiti_payload = body;
+            rd.post_task(std::move(task));
+        }
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        res->ok(result->to_json());
+        return res;
+    };
+
+    this->post_sthiti_eval = [this](const server_http_req & req) {
+        auto res = create_response();
+        const json body = json::parse(req.body);
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_STHITI_EVAL);
+            task.id = rd.get_new_id();
+            task.sthiti_payload = body;
+            rd.post_task(std::move(task));
+        }
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
         res->ok(result->to_json());
         return res;
     };

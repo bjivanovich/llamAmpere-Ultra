@@ -222,6 +222,15 @@ struct server_routes {
     server_http_context::handler_t post_systemone;
     server_http_context::handler_t get_lora_adapters;
     server_http_context::handler_t post_lora_adapters;
+    // VMM fast model swapping
+    server_http_context::handler_t post_vmm_sleep;
+    server_http_context::handler_t post_vmm_wake;
+    server_http_context::handler_t get_vmm_status;
+    // Qwen-Memory-Lab native Stage-1 latent gate & Sthiti lesson injection
+    server_http_context::handler_t get_qml_status;
+    server_http_context::handler_t post_qml_gate;
+    server_http_context::handler_t post_sthiti_load;
+    server_http_context::handler_t post_sthiti_eval;
 
     // to be used in router mode
     json get_model_info() const;

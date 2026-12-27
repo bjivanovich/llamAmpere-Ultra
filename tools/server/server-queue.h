@@ -21,6 +21,7 @@ private:
     bool stopped  = false; // set by terminate(); unlike running, never false before start_loop()
     bool sleeping = false;
     bool req_stop_sleeping = false;
+    bool req_start_sleeping = false;
     int64_t time_last_task = 0;
     int n_inflight = 0; // requests that keep the server awake, see wait_until_no_sleep()
 
@@ -79,6 +80,7 @@ public:
     // returns immediately if not sleeping
     // the server then stays awake until the caller calls release_inflight()
     void wait_until_no_sleep();
+    bool request_sleep_and_wait();
 
     // let the server sleep again once the caller no longer uses the server state
     void release_inflight();

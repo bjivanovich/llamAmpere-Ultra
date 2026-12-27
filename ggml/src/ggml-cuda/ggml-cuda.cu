@@ -2052,6 +2052,17 @@ static ggml_backend_buffer_t ggml_backend_cuda_kv_stream_buffer_alloc(
     ggml_backend_buffer_type_t buft, size_t size);
 
 struct ggml_backend_cuda_buffer_context {
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
+    size_t size = 0;
+    size_t aligned_size = 0;
+    void * host_mirror = nullptr;
+    bool mirror_captured = false;
+    bool is_asleep = false;
+
+    bool sleep();
+    bool wake();
+#endif
     int device;
     void * dev_ptr = nullptr;
     ggml_backend_cuda_phase_arena_t arena = nullptr;
@@ -2560,10 +2571,66 @@ static bool ggml_backend_buft_is_cuda(ggml_backend_buffer_type_t buft) {
         buft->iface.alloc_buffer == ggml_backend_cuda_elastic_buffer_type_alloc);
 }
 
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static bool ggml_cuda_map_sleepable(CUdeviceptr address, size_t size, int physical_device) {
+    CUmemAllocationProp prop = {};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = physical_device;
+    CUmemGenericAllocationHandle handle;
+    if (cuMemCreate(&handle, size, &prop, 0) != CUDA_SUCCESS) {
+        return false;
+    }
+    const CUresult map_status = cuMemMap(address, size, 0, handle, 0);
+    CU_CHECK(cuMemRelease(handle));
+    if (map_status != CUDA_SUCCESS) {
+        return false;
+    }
+    CUmemAccessDesc access = {};
+    access.location = prop.location;
+    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    if (cuMemSetAccess(address, size, &access, 1) != CUDA_SUCCESS) {
+        CU_CHECK(cuMemUnmap(address, size));
+        return false;
+    }
+    return true;
+}
+
+#endif
+
 static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *)buft->context;
 
     ggml_cuda_set_device(buft_ctx->device);
+
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static const bool sleep_enabled = [] {
+        const char * value = getenv("LLAMAMPERE_ENABLE_SLEEP");
+        return value && (value[0] == '1' || value[0] == 't' || value[0] == 'T');
+    }();
+    if (sleep_enabled && size > 32 * 1024 * 1024) {
+        const int physical_device = ggml_cuda_get_physical_device(buft_ctx->device);
+        CUmemAllocationProp prop = {};
+        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = physical_device;
+        size_t granularity = 0;
+        if (cuMemGetAllocationGranularity(&granularity, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) == CUDA_SUCCESS &&
+                granularity > 0 && size <= SIZE_MAX - (granularity - 1)) {
+            const size_t aligned_size = ((size + granularity - 1) / granularity) * granularity;
+            CUdeviceptr address = 0;
+            if (cuMemAddressReserve(&address, aligned_size, 0, 0, 0) == CUDA_SUCCESS) {
+                if (ggml_cuda_map_sleepable(address, aligned_size, physical_device)) {
+                    auto * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, (void *) address);
+                    ctx->size = size;
+                    ctx->aligned_size = aligned_size;
+                    return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+                }
+                CU_CHECK(cuMemAddressFree(address, aligned_size));
+            }
+        }
+    }
+#endif
 
     void * dev_ptr;
     cudaError_t err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
@@ -2738,7 +2805,139 @@ static void ggml_backend_cuda_phase_arena_release(ggml_backend_cuda_phase_arena_
     delete arena;
 }
 
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+bool ggml_backend_cuda_buffer_context::sleep() {
+    if (aligned_size == 0 || is_asleep || dev_ptr == nullptr) return false;
+    ggml_cuda_set_device(device);
+    if (host_mirror == nullptr) {
+        cudaError_t err = cudaHostAlloc(&host_mirror, aligned_size, cudaHostAllocDefault);
+        if (err != cudaSuccess) {
+            GGML_LOG_ERROR("VMM sleep: failed to allocate %zu bytes pinned memory (err=%d)\n", aligned_size, (int)err);
+            return false;
+        }
+    }
+    if (!mirror_captured) {
+        int64_t t_cap0 = ggml_time_us();
+        const cudaError_t copy_status = cudaMemcpy(host_mirror, dev_ptr, size, cudaMemcpyDeviceToHost);
+        if (copy_status != cudaSuccess) {
+            GGML_LOG_ERROR("VMM sleep: host copy failed: %s\n", cudaGetErrorString(copy_status));
+            (void) cudaGetLastError();
+            return false;
+        }
+        int64_t t_cap1 = ggml_time_us();
+        mirror_captured = true;
+        GGML_LOG_INFO("VMM sleep: captured %.2f MiB to pinned host mirror in %.2f ms\n",
+                      size / 1024.0 / 1024.0, (t_cap1 - t_cap0) / 1000.0);
+    }
+    int64_t t0 = ggml_time_us();
+    CUresult res = cuMemUnmap((CUdeviceptr)dev_ptr, aligned_size);
+    int64_t t1 = ggml_time_us();
+    if (res != CUDA_SUCCESS) {
+        GGML_LOG_ERROR("VMM sleep: cuMemUnmap failed on %p (code=%d)\n", dev_ptr, (int)res);
+        return false;
+    }
+    is_asleep = true;
+    GGML_LOG_INFO("VMM sleep: unmapped %.2f MiB from VRAM in %.2f ms\n", aligned_size / 1024.0 / 1024.0, (t1 - t0) / 1000.0);
+    return true;
+}
+
+bool ggml_backend_cuda_buffer_context::wake() {
+    if (!is_asleep) return true;
+    if (dev_ptr == nullptr || host_mirror == nullptr) return false;
+    ggml_cuda_set_device(device);
+    int64_t t0 = ggml_time_us();
+    CUmemAllocationProp prop = {};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = ggml_cuda_get_physical_device(device);
+    const auto address = (CUdeviceptr) dev_ptr;
+    if (!ggml_cuda_map_sleepable(address, aligned_size, prop.location.id)) {
+        GGML_LOG_ERROR("VMM wake: mapping %.2f MiB failed\n", aligned_size / 1048576.0);
+        return false;
+    }
+    const int64_t t_map = ggml_time_us();
+    const cudaError_t copy_status = cudaMemcpy(dev_ptr, host_mirror, size, cudaMemcpyHostToDevice);
+    if (copy_status != cudaSuccess) {
+        GGML_LOG_ERROR("VMM wake: device copy failed: %s\n", cudaGetErrorString(copy_status));
+        (void) cudaGetLastError();
+        CU_CHECK(cuMemUnmap(address, aligned_size));
+        return false;
+    }
+    int64_t t1 = ggml_time_us();
+    is_asleep = false;
+    double dma_sec = (t1 - t_map) / 1000000.0;
+    double gb_sec = (size / (1024.0 * 1024.0 * 1024.0)) / (dma_sec > 0.0001 ? dma_sec : 0.0001);
+    GGML_LOG_INFO("VMM wake: restored %.2f MiB in %.2f ms (map: %.2f ms, DMA: %.2f ms, %.2f GB/s)\n",
+                  size / 1024.0 / 1024.0, (t1 - t0) / 1000.0, (t_map - t0) / 1000.0, (t1 - t_map) / 1000.0, gb_sec);
+
+#if defined(_WIN32)
+    // Windows WDDM 50% pinned RAM cap: free host mirror after restoring to VRAM
+    // so active model consumes 0 MB pinned host RAM, leaving full headroom to preload next model.
+    const char * release_env = getenv("LLAMA_VMM_RELEASE_HOST");
+    if ((release_env == nullptr || release_env[0] != '0') && host_mirror) {
+        cudaFreeHost(host_mirror);
+        host_mirror = nullptr;
+        mirror_captured = false;
+        GGML_LOG_INFO("VMM wake: freed pinned host mirror to reclaim %.2f MiB system RAM\n",
+                      aligned_size / 1024.0 / 1024.0);
+    }
+#endif
+
+    return true;
+}
+
+#endif
+
+bool ggml_backend_cuda_buffer_sleep(ggml_backend_buffer_t buffer) {
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (buffer && ggml_backend_buffer_is_multi_buffer(buffer)) {
+        bool slept = false;
+        for (size_t i = 0; i < ggml_backend_multi_buffer_get_n_buffers(buffer); ++i) {
+            slept = ggml_backend_cuda_buffer_sleep(ggml_backend_multi_buffer_get_buffer(buffer, i)) || slept;
+        }
+        return slept;
+    }
+    if (buffer && ggml_backend_buffer_is_cuda(buffer)) {
+        return static_cast<ggml_backend_cuda_buffer_context *>(buffer->context)->sleep();
+    }
+#else
+    GGML_UNUSED(buffer);
+#endif
+    return false;
+}
+
+bool ggml_backend_cuda_buffer_wake(ggml_backend_buffer_t buffer) {
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (buffer && ggml_backend_buffer_is_multi_buffer(buffer)) {
+        bool ready = true;
+        for (size_t i = 0; i < ggml_backend_multi_buffer_get_n_buffers(buffer); ++i) {
+            ready = ggml_backend_cuda_buffer_wake(ggml_backend_multi_buffer_get_buffer(buffer, i)) && ready;
+        }
+        return ready;
+    }
+    if (buffer && ggml_backend_buffer_is_cuda(buffer)) {
+        return static_cast<ggml_backend_cuda_buffer_context *>(buffer->context)->wake();
+    }
+#else
+    GGML_UNUSED(buffer);
+#endif
+    return true;
+}
+
 ggml_backend_cuda_buffer_context::~ggml_backend_cuda_buffer_context() {
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (aligned_size != 0) {
+        ggml_cuda_set_device(device);
+        if (!is_asleep) {
+            CU_CHECK(cuMemUnmap((CUdeviceptr) dev_ptr, aligned_size));
+        }
+        CU_CHECK(cuMemAddressFree((CUdeviceptr) dev_ptr, aligned_size));
+        if (host_mirror) {
+            CUDA_CHECK(cudaFreeHost(host_mirror));
+        }
+        return;
+    }
+#endif
     if (elastic != nullptr) {
         ggml_cuda_elastic_destroy(elastic);
         return;

@@ -1287,6 +1287,9 @@ struct llama_model {
     explicit llama_model(const llama_model_params & params);
     virtual ~llama_model();
 
+    bool sleep();
+    bool wake();
+
     std::string arch_name() const;
     std::string type_name() const;
 

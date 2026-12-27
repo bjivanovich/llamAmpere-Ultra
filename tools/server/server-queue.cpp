@@ -139,6 +139,19 @@ void server_queue::release_inflight() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     GGML_ASSERT(n_inflight > 0);
     n_inflight--;
+    if (n_inflight == 0 && req_start_sleeping) {
+        condition_tasks.notify_all();
+    }
+}
+
+bool server_queue::request_sleep_and_wait() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    if (!sleeping && running) {
+        req_start_sleeping = true;
+        condition_tasks.notify_all();
+        condition_tasks.wait(lock, [&] { return sleeping || !running; });
+    }
+    return sleeping && running;
 }
 
 void server_queue::terminate() {
@@ -313,7 +326,14 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
     constexpr auto max_wait_time = std::chrono::seconds(1);
     auto should_sleep = [&]() -> bool {
         // caller must hold mutex_tasks
-        if (idle_sleep_ms < 0 || n_inflight > 0) {
+        if (n_inflight > 0) {
+            return false;
+        }
+        if (req_start_sleeping) {
+            req_start_sleeping = false;
+            return true;
+        }
+        if (idle_sleep_ms < 0) {
             return false;
         }
         int64_t now = ggml_time_ms();
@@ -355,6 +375,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 for (auto & cb : callback_sleeping_state) {
                     cb(true);
                 }
+                condition_tasks.notify_all(); // notify request_sleep_and_wait()
                 req_stop_sleeping = false;
                 // wait until we are requested to exit sleeping state
                 condition_tasks.wait(lock, [&]{
@@ -376,7 +397,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
             } else {
                 // wait for new tasks or timeout for checking sleeping condition
                 bool res = condition_tasks.wait_for(lock, max_wait_time, [&]{
-                    return (!queue_tasks.empty() || !running);
+                    return (!queue_tasks.empty() || !running || (req_start_sleeping && n_inflight == 0));
                 });
                 if (res) {
                     break; // new task arrived or terminate
