@@ -44,7 +44,7 @@ static void print_usage(const char * prog) {
     printf("Usage:\n"
            "  %s --in <f32_or_bf16.bin> --out <encoded.bin> --M <rows> --K <cols> --fmt <fmt>\n"
            "       [--in-dtype f32|bf16] [--hess <f64_KxK.bin>] [--hess-triu <f32_triu.bin>]\n"
-           "       [--imatrix-diag <f32_or_f64_K.bin>] [--pis <f32_K.bin>]\n"
+           "       [--imatrix-diag <f32_or_f64_K.bin>] [--imatrix-diag-rows <rows_per_diag>] [--pis <f32_K.bin>]\n"
            "       [--ldlq-mode auto|blk128|blk8|auto_blk8|mm|sub8|sub16|sub32] [--mm-iters <n>] [--mm-on-subblk] [--mm-reuse-seam] [--lookahead <n>] [--refine-passes <1|2>]\n"
            "       [--dead-mask <u8_K.bin>] [--live-only-ridge]\n"
            "       [--psp | --no-psp] [--no-hess-scale] [--damp <float>] [--damp-floor <float>] [--no-auto-damp] [--cos-guard <float>]\n"
@@ -153,7 +153,7 @@ int main(int argc, char ** argv) {
     std::string in_path, out_path, fmt_str, hess_path, hess_triu_path, imat_diag_path, pis_path, gdn_name, dead_mask_path;
     std::string in_dtype = "f32";
     std::string mode_str = "auto";
-    int64_t M = 0, K = 0;
+    int64_t M = 0, K = 0, diag_rows = 0;
     int iters = 5;
     ai4_v3_encode_opts opts;
     double damp_floor = 0.025;
@@ -172,7 +172,13 @@ int main(int argc, char ** argv) {
         else if (a == "--in-dtype" && i + 1 < argc)      in_dtype = argv[++i];
         else if (a == "--hess" && i + 1 < argc)          hess_path = argv[++i];
         else if (a == "--hess-triu" && i + 1 < argc)     hess_triu_path = argv[++i];
-        else if (a == "--imatrix-diag" && i + 1 < argc)  imat_diag_path = argv[++i];
+        else if (a == "--imatrix-diag" && i + 1 < argc)       imat_diag_path = argv[++i];
+        else if (a == "--imatrix-diag-rows" && i + 1 < argc) {
+            if (!cli_parse_i64(argv[++i], diag_rows) || diag_rows <= 0) {
+                fprintf(stderr, "ERROR: --imatrix-diag-rows requires a positive integer\n");
+                return 1;
+            }
+        }
         else if (a == "--pis" && i + 1 < argc)           pis_path = argv[++i];
         else if (a == "--gdn-name" && i + 1 < argc)      gdn_name = argv[++i];
         else if (a == "--ldlq-mode" && i + 1 < argc)     mode_str = argv[++i];
@@ -500,6 +506,12 @@ int main(int argc, char ** argv) {
     std::vector<double> h_diag;
     const bool has_full_h = !hess_path.empty() || !hess_triu_path.empty();
     const bool has_diag_h = !has_full_h && !imat_diag_path.empty();
+    if (diag_rows != 0 && (!has_diag_h || M % diag_rows != 0 || diag_rows % 16 != 0)) {
+        fprintf(stderr, "ERROR: --imatrix-diag-rows requires --imatrix-diag and a multiple of 16 dividing M\n");
+        return 2;
+    }
+    const int64_t group_rows = diag_rows > 0 ? diag_rows : M;
+    const size_t n_groups = (size_t) (M / group_rows);
 
     if (!hess_path.empty()) {
         H_full.resize((size_t) K * (size_t) K);
@@ -518,32 +530,28 @@ int main(int argc, char ** argv) {
             }
         }
     } else if (has_diag_h) {
+        if ((size_t) K > SIZE_MAX / sizeof(double) / n_groups) {
+            fprintf(stderr, "ERROR: --imatrix-diag dimensions overflow\n");
+            return 2;
+        }
+        const size_t n_diag_elems = n_groups * (size_t) K;
         const size_t fsz = get_file_size(imat_diag_path);
-        h_diag.resize((size_t) K);
-        if (fsz == (size_t) K * sizeof(double)) {
+        h_diag.resize(n_diag_elems);
+        if (fsz == n_diag_elems * sizeof(double)) {
             if (!read_file_exact(imat_diag_path, h_diag.data(), fsz)) return 2;
-        } else if (fsz == (size_t) K * sizeof(float)) {
-            std::vector<float> tmp((size_t) K);
+        } else if (fsz == n_diag_elems * sizeof(float)) {
+            std::vector<float> tmp(n_diag_elems);
             if (!read_file_exact(imat_diag_path, tmp.data(), fsz)) return 2;
-            for (int64_t c = 0; c < K; ++c) h_diag[(size_t) c] = (double) tmp[(size_t) c];
+            for (size_t c = 0; c < n_diag_elems; ++c) h_diag[c] = (double) tmp[c];
         } else {
-            fprintf(stderr, "ERROR: --imatrix-diag %s size %zu != %zu (f32) or %zu (f64)\n",
-                    imat_diag_path.c_str(), fsz, (size_t) K * 4u, (size_t) K * 8u);
+            fprintf(stderr, "ERROR: --imatrix-diag %s size %zu != %zu (f32) or %zu (f64) for %lldx%lld\n",
+                    imat_diag_path.c_str(), fsz, n_diag_elems * 4u, n_diag_elems * 8u,
+                    (long long) n_groups, (long long) K);
             return 2;
         }
     }
 
     // Optional h-weighted diagonal vector in W_ref coordinates (scaled by pis^2 when PIS is active).
-    std::vector<double> h_diag_ver;
-    if (has_full_h || has_diag_h) {
-        h_diag_ver.resize((size_t) K, 0.0);
-        for (int64_t c = 0; c < K; ++c) {
-            const double hv = has_full_h ? H_full[(size_t) c * (size_t) K + (size_t) c] : h_diag[(size_t) c];
-            const double p = pis.empty() ? 1.0 : (double) pis[(size_t) c];
-            h_diag_ver[(size_t) c] = (std::isfinite(hv) && hv > 0.0) ? (hv * p * p) : 0.0;
-        }
-    }
-
     const size_t out_bytes = ai4_v3_tensor_nbytes(type, M, K);
     if (out_bytes == 0) {
         fprintf(stderr, "ERROR: invalid shape (%lldx%lld) for format %s\n", (long long) M, (long long) K, ggml_type_name(type));
@@ -581,111 +589,145 @@ int main(int argc, char ** argv) {
     }
 
     const int rb = ai4_v3_rot_size(type, K);
+    const size_t group_bytes = ai4_v3_tensor_nbytes(type, group_rows, K);
+    if (group_bytes == 0 || out_bytes % n_groups != 0 || group_bytes != out_bytes / n_groups) {
+        fprintf(stderr, "ERROR: encoded row groups do not match the tensor layout\n");
+        return 2;
+    }
     float gpu_ms = 0.0f;
     double used_damp = -1.0;
-    bool did_encode = false;
     std::string resolved_mode = mode_str;
     ai4_v3_verify_stats st;
 
-    for (size_t attempt = 0; attempt < damp_ladder.size(); ++attempt) {
-        const double cur_damp = damp_ladder[attempt];
-        ai4_v3_hess_plan plan;
-        const ai4_v3_hess_plan * plan_ptr = nullptr;
+    for (size_t group = 0; group < n_groups; ++group) {
+        const size_t weight_offset = group * (size_t) group_rows * (size_t) K;
+        const float * group_weights = W.data() + weight_offset;
+        const float * group_ref = ref_ptr + weight_offset;
+        const double * group_diagonal = has_diag_h ? h_diag.data() + group * (size_t) K : nullptr;
+        uint8_t * group_output = encoded.data() + group * group_bytes;
+        std::vector<double> h_diag_ver;
+        if (opts.verify_cpu && (has_full_h || has_diag_h)) {
+            h_diag_ver.resize((size_t) K);
+            for (size_t col = 0; col < (size_t) K; ++col) {
+                const double hv = has_full_h ? H_full[col * (size_t) K + col] : group_diagonal[col];
+                const double p = pis.empty() ? 1.0 : (double) pis[col];
+                h_diag_ver[col] = (std::isfinite(hv) && hv > 0.0) ? hv * p * p : 0.0;
+            }
+        }
+        bool encoded_group = false;
+        float group_gpu_ms = 0.0f;
+        double group_damp = -1.0;
 
-        if (cur_damp >= 0.0) {
-            bool pok = false;
-            if (has_full_h) {
+        for (size_t attempt = 0; attempt < damp_ladder.size(); ++attempt) {
+            const double cur_damp = damp_ladder[attempt];
+            ai4_v3_hess_plan plan;
+            const ai4_v3_hess_plan * plan_ptr = nullptr;
+
+            if (cur_damp >= 0.0) {
+                bool pok = false;
+                if (has_full_h) {
 #ifdef GGML_USE_CUDA
-                if (!cpu_only) {
-                    pok = ai4_v3_build_hess_plan_gpu_fp64(H_full.data(), K, rb, type, cur_damp, pis.empty() ? nullptr : pis.data(), plan);
-                } else
+                    if (!cpu_only) {
+                        pok = ai4_v3_build_hess_plan_gpu_fp64(H_full.data(), K, rb, type, cur_damp, pis.empty() ? nullptr : pis.data(), plan);
+                    } else
 #endif
-                {
-                    pok = ai4_v3_build_hess_plan_fp64(H_full.data(), K, rb, type, cur_damp, pis.empty() ? nullptr : pis.data(), plan);
+                    {
+                        pok = ai4_v3_build_hess_plan_fp64(H_full.data(), K, rb, type, cur_damp, pis.empty() ? nullptr : pis.data(), plan);
+                    }
+                } else if (has_diag_h) {
+                    pok = ai4_v3_build_hess_plan_diag_fp64(
+                        group_diagonal, K, rb, type, cur_damp, pis.empty() ? nullptr : pis.data(), plan,
+                        opts.dead_col_mask, opts.live_only_ridge);
                 }
-            } else if (has_diag_h) {
-                pok = ai4_v3_build_hess_plan_diag_fp64(
-                    h_diag.data(), K, rb, type, cur_damp, pis.empty() ? nullptr : pis.data(), plan,
-                    opts.dead_col_mask, opts.live_only_ridge);
-            }
-            if (!pok) {
-                fprintf(stderr, "[ai4-v3-encode] WARN: Hessian plan build failed at damp=%.3f, stepping up...\n", cur_damp);
-                continue;
-            }
-            plan_ptr = &plan;
-            if (ai4_v3_is_aitk_type(type)) {
-                const bool use_b8 = ai4_v3_plan_prefers_aitk_blk8(plan_ptr, opts);
-                if (opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8) {
-                    resolved_mode = use_b8 ? "auto_blk8->blk8" : (opts.mm_iters > 0 ? "auto_blk8->mm" : "auto_blk8->blk128");
-                } else if (opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK16 || opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK32) {
-                    resolved_mode = "blk128";
+                if (!pok) {
+                    fprintf(stderr, "[ai4-v3-encode] WARN: Hessian plan build failed at damp=%.3f, stepping up...\n", cur_damp);
+                    continue;
+                }
+                plan_ptr = &plan;
+                if (ai4_v3_is_aitk_type(type)) {
+                    const bool use_b8 = ai4_v3_plan_prefers_aitk_blk8(plan_ptr, opts);
+                    if (opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8) {
+                        resolved_mode = use_b8 ? "auto_blk8->blk8" : (opts.mm_iters > 0 ? "auto_blk8->mm" : "auto_blk8->blk128");
+                    } else if (opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK16 || opts.ldlq_mode == AI4_V3_LDLQ_SUBBLK32) {
+                        resolved_mode = "blk128";
+                    } else {
+                        resolved_mode = mode_str;
+                    }
+                    if (attempt == 0 && use_b8) {
+                        float max_g8 = 0.0f;
+                        for (float g : plan.intra_gain_blk8_db) max_g8 = std::max(max_g8, g);
+                        fprintf(stderr, "[ai4-v3-encode] AITk intra-128 blk8 LDLQ engaged (%s, H_diag max/med=%.1fx, max_g8=%.2f dB)\n",
+                                resolved_mode.c_str(), plan.h_diag_max_over_med, max_g8);
+                    }
                 } else {
-                    resolved_mode = mode_str;
-                }
-                if (attempt == 0 && use_b8) {
-                    float max_g8 = 0.0f;
-                    for (float g : plan.intra_gain_blk8_db) max_g8 = std::max(max_g8, g);
-                    fprintf(stderr, "[ai4-v3-encode] AITk intra-128 blk8 LDLQ engaged (%s, H_diag max/med=%.1fx, max_g8=%.2f dB)\n",
-                            resolved_mode.c_str(), plan.h_diag_max_over_med, max_g8);
+                    if (opts.ldlq_mode == AI4_V3_LDLQ_BLK8) {
+                        resolved_mode = "blk128";
+                    } else if (opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8) {
+                        resolved_mode = "auto";
+                    } else {
+                        resolved_mode = mode_str;
+                    }
                 }
             } else {
-                if (opts.ldlq_mode == AI4_V3_LDLQ_BLK8) {
-                    resolved_mode = "blk128";
-                } else if (opts.ldlq_mode == AI4_V3_LDLQ_AUTO_BLK8) {
-                    resolved_mode = "auto";
-                } else {
-                    resolved_mode = mode_str;
+                resolved_mode = "unwt";
+            }
+
+            group_gpu_ms = 0.0f;
+#ifdef GGML_USE_CUDA
+            if (!cpu_only && ai4_v3_is_v3_type(type)) {
+                const int rc = ai4_v3_cuda_encode_tensor_ex(
+                    type, group_weights, group_rows, K, plan_ptr, pis.empty() ? nullptr : pis.data(), opts, group_output, group_bytes, &group_gpu_ms);
+                if (rc != 0) {
+                    fprintf(stderr, "ERROR: GPU encode failed (rc=%d)\n", rc);
+                    return 3;
+                }
+            } else
+#endif
+            {
+                if (!ai4_v3_cpu_encode_tensor_ex(
+                        type, group_weights, group_rows, K, plan_ptr, pis.empty() ? nullptr : pis.data(), opts, group_output, group_bytes)) {
+                    fprintf(stderr, "ERROR: CPU encode failed\n");
+                    return 3;
                 }
             }
-        } else {
-            resolved_mode = "unwt";
-        }
 
-        gpu_ms = 0.0f;
-#ifdef GGML_USE_CUDA
-        if (!cpu_only && ai4_v3_is_v3_type(type)) {
-            const int rc = ai4_v3_cuda_encode_tensor_ex(
-                type, W.data(), M, K, plan_ptr, pis.empty() ? nullptr : pis.data(), opts, encoded.data(), out_bytes, &gpu_ms);
-            if (rc != 0) {
-                fprintf(stderr, "ERROR: GPU encode failed (rc=%d)\n", rc);
-                return 3;
-            }
-        } else
-#endif
-        {
-            if (!ai4_v3_cpu_encode_tensor_ex(
-                    type, W.data(), M, K, plan_ptr, pis.empty() ? nullptr : pis.data(), opts, encoded.data(), out_bytes)) {
-                fprintf(stderr, "ERROR: CPU encode failed\n");
-                return 3;
-            }
-        }
+            encoded_group = true;
+            group_damp = cur_damp;
+            if (!opts.verify_cpu) { st.ok = true; break; }
 
-        did_encode = true;
-        used_damp = cur_damp;
-        if (!opts.verify_cpu) { st.ok = true; break; }
+            const double guard = (cur_damp >= 0.0 && opts.auto_damp && attempt + 1 < damp_ladder.size())
+                                 ? std::max(opts.min_cos, opts.cos_guard)
+                                 : opts.min_cos;
+            const double * h_ver = (cur_damp >= 0.0 && !h_diag_ver.empty()) ? h_diag_ver.data() : nullptr;
+            const double unwt_floor = h_ver ? std::min(guard, 0.90) : guard;
+            st = ai4_v3_verify_dequant_cpu(type, group_ref, group_output, group_bytes, group_rows, K, guard, opts.verify_all_slabs, h_ver, 1e-7, unwt_floor);
+            if (st.ok) break;
 
-        const double guard = (cur_damp >= 0.0 && opts.auto_damp && attempt + 1 < damp_ladder.size())
-                             ? std::max(opts.min_cos, opts.cos_guard)
-                             : opts.min_cos;
-        const double * h_ver = (cur_damp >= 0.0 && !h_diag_ver.empty()) ? h_diag_ver.data() : nullptr;
-        const double unwt_floor = h_ver ? std::min(guard, 0.90) : guard;
-        st = ai4_v3_verify_dequant_cpu(type, ref_ptr, encoded.data(), out_bytes, M, K, guard, opts.verify_all_slabs, h_ver, 1e-7, unwt_floor);
-        if (st.ok) break;
-
-        if (attempt + 1 < damp_ladder.size()) {
-            if (st.used_weighted_verify) {
-                fprintf(stderr, "[ai4-v3-encode] ADAPTIVE_DAMP: damp=%.3f gave w_min_cos=%.5f min_cos=%.5f < guard=%.3f (unwt>=%.3f) -> retrying next damp...\n",
-                        cur_damp, st.w_min_cos, st.min_cos, guard, unwt_floor);
-            } else {
-                fprintf(stderr, "[ai4-v3-encode] ADAPTIVE_DAMP: damp=%.3f gave min_cos=%.5f < guard=%.3f -> retrying next damp...\n",
-                        cur_damp, st.min_cos, guard);
+            if (attempt + 1 < damp_ladder.size()) {
+                if (st.used_weighted_verify) {
+                    fprintf(stderr, "[ai4-v3-encode] ADAPTIVE_DAMP: damp=%.3f gave w_min_cos=%.5f min_cos=%.5f < guard=%.3f (unwt>=%.3f) -> retrying next damp...\n",
+                            cur_damp, st.w_min_cos, st.min_cos, guard, unwt_floor);
+                } else {
+                    fprintf(stderr, "[ai4-v3-encode] ADAPTIVE_DAMP: damp=%.3f gave min_cos=%.5f < guard=%.3f -> retrying next damp...\n",
+                            cur_damp, st.min_cos, guard);
+                }
             }
         }
+
+        if (!encoded_group) {
+            fprintf(stderr, "ERROR: all Hessian plans failed for row group %zu\n", group);
+            return 3;
+        }
+        if (n_groups > 1 && opts.verify_cpu && !st.ok) {
+            fprintf(stderr, "ERROR: CPU roundtrip verification failed for row group %zu\n", group);
+            return 4;
+        }
+        gpu_ms += group_gpu_ms;
+        used_damp = std::max(used_damp, group_damp);
     }
 
-    if (!did_encode) {
-        fprintf(stderr, "ERROR: all encode attempts failed (Hessian plan failed for every damping step); refusing to write zero weights\n");
-        return 3;
+    if (n_groups > 1 && opts.verify_cpu) {
+        st = ai4_v3_verify_dequant_cpu(type, ref_ptr, encoded.data(), out_bytes, M, K, opts.min_cos, opts.verify_all_slabs);
     }
 
     if (opts.verify_cpu) {
