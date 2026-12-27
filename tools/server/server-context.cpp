@@ -18192,8 +18192,8 @@ struct server_res_generator : server_res_spipe {
             std::unique_ptr<server_replica_lease> lease = nullptr)
             : rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS),
               replica_lease(std::move(lease)) {
-        // fast path in case sleeping is disabled
-        bypass_sleep |= sleep_idle_seconds < 0;
+        // Manual VMM sleep is available even when idle sleep is disabled.
+        GGML_UNUSED(sleep_idle_seconds);
         if (!bypass_sleep) {
             queue_tasks.wait_until_no_sleep();
             queue_awake = &queue_tasks;
@@ -20308,6 +20308,10 @@ void server_routes::init_routes() {
         auto res = create_response(true);
         queue_tasks.wait_until_no_sleep();
         queue_tasks.release_inflight();
+        if (queue_tasks.is_sleeping()) {
+            res->error(format_error_response("Server is shutting down", ERROR_TYPE_SERVER));
+            return res;
+        }
         res->ok({{"status", "awake"}, {"is_sleeping", false}});
         return res;
     };

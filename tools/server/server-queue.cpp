@@ -125,11 +125,11 @@ void server_queue::wait_until_no_sleep() {
         if (!req_stop_sleeping) {
             QUE_DBG("%s", "requesting to stop sleeping\n");
             req_stop_sleeping = true;
-            condition_tasks.notify_one(); // only main thread is waiting on this
+            condition_tasks.notify_all();
         }
         QUE_DBG("%s", "waiting until no sleep\n");
         condition_tasks.wait(lock, [&]{
-            return !sleeping;
+            return !sleeping || stopped;
         });
     }
     n_inflight++;
